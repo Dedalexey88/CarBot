@@ -1,6 +1,7 @@
 """Офлайн-тесты истории каптов и отправки в Discord."""
 import asyncio
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,22 @@ CLAN = "Clan Soprano"
 RIVAL = "Команда А"
 AFK_LABEL = "Команда соперников — АФК"
 ROSTER_PLAYERS = {CLAN: "Soprano_Player", RIVAL: "Rival_Player"}
+MVP_LABEL = "СЦИ (Самый ценный игрок)"
+MVP_FIELD = f"🟠 {MVP_LABEL}"
+
+
+def plain_table_text(text):
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", text).split())
+
+
+def amber_names(text):
+    return [span.strip() for span in re.findall(r"\x1b\[33m([^\x1b]*)\x1b\[0m", text)]
+
+
+def fake_message():
+    message = Mock(spec=discord.Message)
+    message.to_reference.return_value = Mock(spec=discord.MessageReference)
+    return message
 
 
 BEST_ROSTER_URL = "https://vzp-gta5rp.com/families/112217?roster=best"
@@ -133,8 +150,10 @@ class VzpPageTests(unittest.TestCase):
         self.assertIn("6 декабря 2026 г. в 21:19 МСК", embed.description)
         self.assertIn("Длительность: 3 мин", embed.description)
         self.assertIn("Формат: до 8 на 8", embed.description)
-        self.assertIn("ИГРОК K D DMG HIT% HS%", " ".join(embed.description.split()))
-        self.assertIn("Боец 2 2 0 294 19% 7.9%", " ".join(embed.description.split()))
+        plain = plain_table_text(embed.description)
+        self.assertIn("ИГРОК K D DMG HIT% HS%", plain)
+        self.assertIn("Боец 2 2 0 294 19% 7.9%", plain)
+        self.assertEqual(amber_names(embed.description), ["Боец 2"])
         self.assertNotIn("SHOTS", embed.description)
 
         snapshot["text"] = snapshot["text"].replace("ПОБЕДА ЗАЩИТЫ", "В ПРОЦЕССЕ")
@@ -300,11 +319,47 @@ class VzpNavigationTests(unittest.IsolatedAsyncioTestCase):
         page.goto.assert_awaited_once()
 
 
+class CaptureMvpTests(unittest.TestCase):
+    def test_mvp_prioritizes_damage_then_kills_then_site_order(self):
+        more_kills = player("More_Kills", 100, 0, 1233, 0, 0)
+        tied_damage = player("Tied_Damage", 11, 0, 1234, 0, 0)
+        first = player("First_MVP", 12, 0, 1234, 0, 0)
+        second = player("Second_MVP", 12, 0, 1234, 0, 0)
+        mvp = stats._capture_mvp({"attackers": [more_kills, tied_damage], "defenders": [first, second]})
+        self.assertIs(mvp.player, first)
+        self.assertEqual((mvp.kills, mvp.damage), (12, 1234))
+        with self.assertRaises(AttributeError):
+            mvp.damage = 0
+
+        reverse = stats._capture_mvp({"attackers": [second], "defenders": [first]})
+        self.assertIs(reverse.player, second)
+
+    def test_mvp_parses_formatted_integer_metrics(self):
+        for raw in ("1 234", "1\u00a0234", "1,234"):
+            with self.subTest(raw=raw):
+                member = player("Formatted", raw, 0, raw, 0, 0)
+                mvp = stats._capture_mvp({"attackers": [member], "defenders": []})
+                self.assertIs(mvp.player, member)
+                self.assertEqual((mvp.kills, mvp.damage), (1234, 1234))
+                self.assertIs(type(mvp.kills), int)
+                self.assertIs(type(mvp.damage), int)
+
+    def test_mvp_is_absent_for_no_roster_zeroes_or_missing_metrics(self):
+        for roster in (
+            [], [player("Zero", "0", 0, 0, 0, 0)],
+            [player("No_Data", "—", 0, "—", 0, 0)],
+            [player("No_Kills", "—", 0, 200, 0, 0), player("No_Damage", 5, 0, "—", 0, 0)],
+        ):
+            with self.subTest(roster=roster):
+                self.assertIsNone(stats._capture_mvp({"attackers": [], "defenders": roster}))
+
+
 class CapturePostTests(unittest.TestCase):
-    def test_card_matches_the_website(self):
+    def test_card_matches_the_website_and_highlights_only_the_mvp_name(self):
         embed, attachment = stats.capture_post(detail(str(uuid4())))
         self.assertIsNone(attachment)
         self.assertEqual(embed.title, "Стройка Alta")
+        self.assertEqual(embed.color, discord.Color.orange())
         self.assertNotIn(AFK_LABEL, embed.description)
         expected = (
             "Победа защитников\nАтака: Decepticons\nЗащита: Clan Soprano\nМакс. игроков: 5\n"
@@ -313,10 +368,14 @@ class CapturePostTests(unittest.TestCase):
         self.assertTrue(embed.description.startswith(expected))
         self.assertIn("**Decepticons**\nKills: 0\nDamage: 260\nHS: 3", embed.description)
         self.assertIn("**Clan Soprano**\nWINNER\nKills: 4\nDamage: 728\nHS: 11", embed.description)
-        self.assertIn("ИГРОК K SHOTS DMG HIT% HS%", " ".join(embed.description.split()))
-        self.assertIn("Timur_Decepticonez 0 63 97 22.2% 3.2%", " ".join(embed.description.split()))
-        self.assertIn("Grisha_Decepticonov 0 0 0 0% 0%", " ".join(embed.description.split()))
-        self.assertIn("Lesha_Krug 2 152 313 27% 6.6%", " ".join(embed.description.split()))
+        self.assertIn("```ansi\n", embed.description)
+        self.assertEqual(amber_names(embed.description), ["Lesha_Krug"])
+        self.assertEqual(embed.description.count("\x1b"), 2)
+        plain = plain_table_text(embed.description)
+        self.assertIn("ИГРОК K SHOTS DMG HIT% HS%", plain)
+        self.assertIn("Timur_Decepticonez 0 63 97 22.2% 3.2%", plain)
+        self.assertIn("Grisha_Decepticonov 0 0 0 0% 0%", plain)
+        self.assertIn("Lesha_Krug 2 152 313 27% 6.6%", plain)
 
     def test_attacking_team_can_win(self):
         event = detail(str(uuid4()))
@@ -326,15 +385,27 @@ class CapturePostTests(unittest.TestCase):
         self.assertIn("**Decepticons**\nWINNER", embed.description)
         self.assertEqual(embed.description.count("WINNER"), 1)
 
-    def test_long_tables_are_preserved_in_an_attachment(self):
+    def test_long_tables_keep_clean_attachment_and_mvp_bottom_field(self):
         event = detail(str(uuid4()))
         event["defenders"] = [player(f"Player_{i:03d}", 1, 10, 20, 30, 0) for i in range(180)]
         embed, attachment = stats.capture_post(event)
+        self.assertIsNotNone(attachment)
+        try:
+            report = attachment.fp.getvalue().decode("utf-8")
+        finally:
+            attachment.close()
         self.assertLessEqual(len(embed.description), 4096)
         self.assertIn("во вложении", embed.description)
-        self.assertIn("Timur_Decepticonez", attachment.fp.getvalue().decode("utf-8"))
-        self.assertIn("Player_179", attachment.fp.getvalue().decode("utf-8"))
-        attachment.close()
+        self.assertIn("Player_179", report)
+        self.assertNotIn("\x1b", report)
+        _, label, mvp_section = report.rpartition("СЦИ")
+        self.assertEqual(label, "СЦИ")
+        self.assertIn("Timur_Decepticonez", mvp_section)
+        self.assertEqual(embed.color, discord.Color.orange())
+        field = embed.fields[-1]
+        self.assertEqual(field.name, MVP_FIELD)
+        self.assertEqual(amber_names(field.value), ["Timur_Decepticonez"])
+        self.assertIn("Убийств: **0** · Урон: **97**", field.value)
 
 
 class BestRosterPublisherTests(unittest.IsolatedAsyncioTestCase):
@@ -443,24 +514,35 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
             await self.publisher.poll(self.site, self.publish)
         self.assertFalse(self.path.exists())
 
-    async def test_worker_sends_embeds_to_requested_channel_without_mentions(self):
+    def assert_mvp_reply(self, sent, *, capture_id, report, name, kills, damage):
+        self.assertEqual(sent.args, (
+            f"@everyone {MVP_LABEL}\n```ansi\n\x1b[33m{name}\x1b[0m\n```\nУбийств: **{kills}** · Урон: **{damage}**",
+        ))
+        self.assertNotIn("embed", sent.kwargs)
+        self.assertIs(sent.kwargs["reference"], report.to_reference.return_value)
+        self.assertEqual(sent.kwargs["nonce"], f"vzp-mvp-{capture_id.replace('-', '')[:16]}")
+        self.assertEqual(sent.kwargs["allowed_mentions"].to_dict(), {"parse": ["everyone"]})
+
+    async def test_worker_sends_report_without_mentions_then_mvp_reply(self):
         self.path.write_text("[]", encoding="utf-8")
         new = str(uuid4())
         self.site.history.return_value = [match(new)]
-        channel_id = 1563215036233682975
-        channel = Mock(spec=discord.TextChannel)
-        channel.send = AsyncMock()
+        report = fake_message()
+        channel = Mock(spec=discord.TextChannel, send=AsyncMock(side_effect=[report, fake_message()]))
         client = SimpleNamespace(wait_until_ready=AsyncMock(), is_closed=Mock(side_effect=[False, False, True]),
                                  get_channel=Mock(return_value=None), fetch_channel=AsyncMock(return_value=channel))
         with patch.object(stats, "async_playwright", return_value=MagicMock()), \
                 patch.object(stats, "VzpSite", return_value=self.site), patch.object(stats, "POLL_SECONDS", 0):
-            await stats.watch_vzp_captures(client, channel_id, self.path, self.log)
-        client.fetch_channel.assert_awaited_once_with(channel_id)
-        channel.send.assert_awaited_once()
-        payload = channel.send.await_args.kwargs
-        self.assertEqual(payload["embed"].title, "Стройка Alta")
-        self.assertEqual(payload["allowed_mentions"].to_dict()["parse"], [])
-        self.assertEqual(payload["nonce"], new.replace("-", "")[:24])
+            await stats.watch_vzp_captures(client, STATS_CHANNEL_ID, self.path, self.log)
+        client.fetch_channel.assert_awaited_once_with(STATS_CHANNEL_ID)
+        primary, reply = channel.send.await_args_list
+        self.assertEqual(primary.args, ())
+        self.assertNotIn("content", primary.kwargs)
+        self.assertEqual(primary.kwargs["embed"].title, "Стройка Alta")
+        self.assertEqual(primary.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+        self.assertEqual(primary.kwargs["nonce"], new.replace("-", "")[:24])
+        self.assert_mvp_reply(reply, capture_id=new, report=report, name="Lesha_Krug", kills=2, damage=313)
+        report.to_reference.assert_called_once_with(fail_if_not_exists=False)
 
     async def test_worker_posts_new_partial_captures_once_to_the_stats_channel(self):
         old, one_table, no_tables = (str(uuid4()) for _ in range(3))
@@ -471,7 +553,9 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
             no_tables: stats._capture_from_page(no_tables, roster_snapshot(clan_attacks=True)),
         }
         self.site.capture.side_effect = events.__getitem__
-        channel = Mock(spec=discord.TextChannel, send=AsyncMock())
+        report = fake_message()
+        empty_report = fake_message()
+        channel = Mock(spec=discord.TextChannel, send=AsyncMock(side_effect=[report, fake_message(), empty_report]))
         client = SimpleNamespace(
             wait_until_ready=AsyncMock(), is_closed=Mock(side_effect=[False, False, False, True]),
             get_channel=Mock(return_value=channel), fetch_channel=AsyncMock(),
@@ -486,15 +570,49 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.site.history.await_count, 3)
         self.assertEqual(self.site.capture.await_args_list, [call(one_table), call(no_tables)])
         self.assertEqual({lookup.args[0] for lookup in client.get_channel.call_args_list}, {STATS_CHANNEL_ID})
-        self.assertEqual(channel.send.await_count, 2)
-        for capture_id, sent in zip((one_table, no_tables), channel.send.await_args_list):
+        partial, reply, empty = channel.send.await_args_list
+        for capture_id, sent in ((one_table, partial), (no_tables, empty)):
             with self.subTest(capture_id=capture_id):
                 payload = sent.kwargs
                 self.assertEqual(payload["embed"].url, f"{stats.SITE_URL}/vzp/{capture_id}")
                 self.assertEqual(payload["embed"].description.count(AFK_LABEL), 1)
-                self.assertEqual(payload["allowed_mentions"].to_dict()["parse"], [])
+                self.assertEqual(payload["allowed_mentions"].to_dict(), {"parse": []})
                 self.assertEqual(payload["nonce"], capture_id.replace("-", "")[:24])
+        self.assert_mvp_reply(reply, capture_id=one_table, report=report, name=ROSTER_PLAYERS[CLAN], kills=1, damage=210)
+        report.to_reference.assert_called_once_with(fail_if_not_exists=False)
+        empty_report.to_reference.assert_not_called()
+        self.assertNotIn("\x1b", empty.kwargs["embed"].description)
+        self.assertNotIn(MVP_FIELD, [field.name for field in empty.kwargs["embed"].fields])
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), sorted([old, one_table, no_tables]))
+
+    async def test_worker_retries_only_mvp_reply_with_original_winner_reference_and_nonce(self):
+        self.path.write_text("[]", encoding="utf-8")
+        capture_id = str(uuid4())
+        self.site.history.return_value = [match(capture_id)]
+        changed = detail(capture_id)
+        changed["defenders"] = [player("Recalculated_Player", 18, 65, 9999, 35, 15)]
+        self.site.capture.side_effect = [detail(capture_id), changed]
+        report = fake_message()
+        failure = discord.HTTPException(SimpleNamespace(status=503, reason="Unavailable"), "MVP reply failed")
+        channel = Mock(spec=discord.TextChannel, send=AsyncMock(side_effect=[report, failure, fake_message()]))
+        client = SimpleNamespace(
+            wait_until_ready=AsyncMock(), is_closed=Mock(side_effect=[False, False, False, True]),
+            get_channel=Mock(return_value=channel), fetch_channel=AsyncMock(),
+        )
+        with (
+            patch.object(stats, "async_playwright", return_value=MagicMock()),
+            patch.object(stats, "VzpSite", return_value=self.site),
+            patch.object(stats.asyncio, "sleep", new_callable=AsyncMock),
+        ):
+            await stats.watch_vzp_captures(client, STATS_CHANNEL_ID, self.path, self.log)
+
+        primary, failed, retried = channel.send.await_args_list
+        self.assertEqual(primary.kwargs["embed"].url, f"{stats.SITE_URL}/vzp/{capture_id}")
+        self.assertEqual(primary.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+        for reply in (failed, retried):
+            self.assert_mvp_reply(reply, capture_id=capture_id, report=report, name="Lesha_Krug", kills=2, damage=313)
+        report.to_reference.assert_called_with(fail_if_not_exists=False)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [capture_id])
 
     async def test_worker_counts_poll_time_towards_the_minute_and_clamps_overrun(self):
         client = SimpleNamespace(
@@ -580,7 +698,7 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
             older: detail(older),
         }
         self.site.capture.side_effect = captures.__getitem__
-        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123), send=AsyncMock())
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123), send=AsyncMock(return_value=fake_message()))
         client = SimpleNamespace(get_channel=Mock(return_value=channel))
         with patch.object(stats, "async_playwright", return_value=MagicMock()), \
                 patch.object(stats, "VzpSite", return_value=self.site):
@@ -594,7 +712,13 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["content"], "🧪 **Тестовая статистика ВЗП**")
             self.assertEqual(payload["embed"].url, f"{stats.SITE_URL}/vzp/{latest}")
             self.assertIn(AFK_LABEL, payload["embed"].description)
+            field = payload["embed"].fields[-1]
+            self.assertEqual(field.name, MVP_FIELD)
+            self.assertEqual(amber_names(field.value), [ROSTER_PLAYERS[CLAN]])
+            self.assertIn("Убийств: **1** · Урон: **210**", field.value)
+            self.assertEqual(payload["allowed_mentions"].to_dict(), {"parse": []})
             self.assertNotIn("nonce", payload)
+        channel.send.return_value.to_reference.assert_not_called()
         self.assertFalse(self.path.exists())
 
     async def test_manual_test_cannot_send_to_another_guild(self):

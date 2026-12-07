@@ -8,6 +8,7 @@ import json
 import os
 import re
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 from uuid import UUID
@@ -25,6 +26,9 @@ BEST_PLAYERS_LIMIT = 6
 POLL_SECONDS = 60
 DRIVER_RETRY_SECONDS = 60
 PENDING_LABELS = {"идёт", "идет", "в процессе"}
+MVP_LABEL = "СЦИ (Самый ценный игрок)"
+MVP_NAME_COLOR = "\x1b[33m"  # Янтарный цвет в ограниченной ANSI-палитре Discord.
+ANSI_RESET = "\x1b[0m"
 
 # Сайт больше не отдаёт старый JSON API. Используем публичные ссылки и таблицы,
 # привязываясь к заголовкам, а не к сгенерированным CSS-классам Next.js.
@@ -375,7 +379,50 @@ def best_players_post(players: list[dict[str, str | None]]) -> discord.Embed:
     return embed
 
 
-def _table(players: list[dict[str, Any]], *, current_site: bool = False) -> str:
+@dataclass(frozen=True, slots=True)
+class _CaptureMvp:
+    player: dict[str, Any]
+    kills: int
+    damage: int
+
+
+def _metric_count(value: Any) -> int | None:
+    if type(value) is int:
+        return value if value >= 0 else None
+    if type(value) is float:
+        return int(value) if value >= 0 and value.is_integer() else None
+    if isinstance(value, str):
+        digits = "".join(value.split())
+        if re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", digits):
+            return int(digits.replace(",", ""))
+    return None
+
+
+def _capture_mvp(event: dict[str, Any]) -> _CaptureMvp | None:
+    winner = None
+    for side in ("attackers", "defenders"):
+        for player in event.get(side, []):
+            kills, damage = _metric_count(player.get("kills")), _metric_count(player.get("damage"))
+            if kills is None or damage is None or not (kills or damage) or _name(player.get("charName")) == "—":
+                continue
+            if winner is None or (damage, kills) > (winner.damage, winner.kills):
+                winner = _CaptureMvp(player, kills, damage)
+    return winner
+
+
+def _color_mvp_name(name: str) -> str:
+    return f"{MVP_NAME_COLOR}{name}{ANSI_RESET}"
+
+
+def _mvp_section(mvp: _CaptureMvp) -> str:
+    name = _name(mvp.player.get("charName")).replace("`", "′").replace("\x1b", "")[:128]
+    name = discord.utils.escape_mentions(name)
+    damage = f"{mvp.damage:,}".replace(",", " ")
+    return f"```ansi\n{_color_mvp_name(name)}\n```\nУбийств: **{mvp.kills}** · Урон: **{damage}**"
+
+
+def _table(players: list[dict[str, Any]], *, current_site: bool = False,
+           highlight: dict[str, Any] | None = None) -> str:
     third_column, third_field = ("D", "deaths") if current_site else ("SHOTS", "shots")
     rows = [["ИГРОК", "K", third_column, "DMG", "HIT%", "HS%"]]
 
@@ -383,19 +430,23 @@ def _table(players: list[dict[str, Any]], *, current_site: bool = False) -> str:
         return f"{value:g}%" if isinstance(value, (int, float)) else str(value)
 
     for player in players:
-        rows.append([
+        cells = (
             _name(player["charName"]), str(player["kills"]), str(player[third_field]), str(player["damage"]),
             percent(player["hitPercent"]), percent(player["hsPercent"]),
-        ])
+        )
+        rows.append([cell.replace("\x1b", "") for cell in cells])
     widths = [max(map(len, column)) for column in zip(*rows)]
-    return "\n".join(
-        "  ".join([row[0].ljust(widths[0]), *(cell.rjust(width) for cell, width in zip(row[1:], widths[1:]))])
-        for row in rows
-    )
+    lines = []
+    for index, row in enumerate(rows):
+        name = _color_mvp_name(row[0]) if index and players[index - 1] is highlight else row[0]
+        padded_name = name + " " * (widths[0] - len(row[0]))
+        lines.append("  ".join([padded_name, *(cell.rjust(width) for cell, width in zip(row[1:], widths[1:]))]))
+    return "\n".join(lines)
 
 
-def capture_post(event: dict[str, Any]) -> tuple[discord.Embed, discord.File | None]:
-    """Одна карточка на капт; если таблицы не помещаются, полный отчёт — во вложении."""
+def capture_post(event: dict[str, Any], *, show_mvp: bool = False) -> tuple[discord.Embed, discord.File | None]:
+    """Карточка капта; длинные таблицы остаются во вложении."""
+    mvp = _capture_mvp(event)
     title = _name(event.get("pointName") or event.get("map"))
     attacker, defender = _name(event["attackerName"]), _name(event["defenderName"])
     attack_won = event["isAttackerWin"]
@@ -430,17 +481,25 @@ def capture_post(event: dict[str, Any]) -> tuple[discord.Embed, discord.File | N
             totals += f"\nHS: {stats['headshots']}"
         badge = "\nWINNER" if won else ""
         table = _table(players, current_site=from_page) if players else "Состав не опубликован на сайте."
-        code = table.replace("`", "′")
-        description.append(f"**{escape(name)}**{badge}\n{totals}\n```\n{code}\n```")
+        highlight = mvp.player if mvp and any(player is mvp.player for player in players) else None
+        language = "ansi" if highlight is not None else ""
+        code = _table(players, current_site=from_page, highlight=highlight) if highlight is not None else table
+        code = code.replace("`", "′")
+        description.append(f"**{escape(name)}**{badge}\n{totals}\n```{language}\n{code}\n```")
         report.append(f"{name}{badge}\n{totals}\n{table}")
 
     body = "\n\n".join(description)
     attachment = None
     if len(body.encode("utf-16-le")) // 2 > 4096:
         body = f"{description[0]}\n\nПолная статистика обеих команд — во вложении."
+        if mvp is not None:
+            player_name = _name(mvp.player["charName"]).replace("\x1b", "")
+            report.append(f"{MVP_LABEL}: {player_name}\nУбийств: {mvp.kills} · Урон: {mvp.damage}")
         attachment = discord.File(io.BytesIO("\n\n".join(report).encode("utf-8")), filename="vzp-capture.txt")
     embed = discord.Embed(title=title[:128], description=body, url=f"{SITE_URL}/vzp/{event['eventId']}",
-                          color=discord.Color.blurple())
+                          color=discord.Color.orange() if mvp is not None else discord.Color.blurple())
+    if mvp is not None and (show_mvp or attachment is not None):
+        embed.add_field(name=f"🟠 {MVP_LABEL}", value=_mvp_section(mvp), inline=False)
     return embed, attachment
 
 
@@ -566,7 +625,7 @@ async def _stats_channel(client: discord.Client, channel_id: int) -> discord.abc
 
 async def _send_capture(channel: discord.abc.Messageable, event: dict[str, Any], *,
                         test: bool = False) -> discord.Message:
-    embed, attachment = capture_post(event)
+    embed, attachment = capture_post(event, show_mvp=test)
     kwargs: dict[str, Any] = {"file": attachment} if attachment else {}
     if test:
         # Тест не использует nonce автооповещения и не отмечает капт опубликованным.
@@ -607,9 +666,26 @@ async def watch_vzp_captures(client: discord.Client, channel_id: int, state_path
     await client.wait_until_ready()
     publisher = CapturePublisher(state_path, log)
     session = session if session is not None else VzpSiteSession()
+    pending_mvp: dict[str, tuple[discord.Message, str]] = {}
 
     async def publish(capture_id: str, event: dict[str, Any]) -> None:
-        await _send_capture(await _stats_channel(client, channel_id), event)
+        channel = await _stats_channel(client, channel_id)
+        if capture_id not in pending_mvp:
+            mvp = _capture_mvp(event)
+            report = await _send_capture(channel, event)
+            if mvp is None:
+                return
+            # Если уведомление не отправится, на следующем опросе повторим только его.
+            pending_mvp[capture_id] = report, _mvp_section(mvp)
+
+        report, section = pending_mvp[capture_id]
+        await channel.send(
+            f"@everyone {MVP_LABEL}\n{section}",
+            reference=report.to_reference(fail_if_not_exists=False),
+            nonce=f"vzp-mvp-{UUID(capture_id).hex[:16]}",
+            allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False, replied_user=False),
+        )
+        del pending_mvp[capture_id]
 
     loop = asyncio.get_running_loop()
     announced = False
