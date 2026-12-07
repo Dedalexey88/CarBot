@@ -6,7 +6,6 @@ import re
 import time
 import unicodedata
 import uuid
-from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Callable, Iterable
@@ -23,6 +22,7 @@ ANNOUNCEMENT_TEXT = f"@everyone {ANNOUNCEMENT_TITLE}!"
 RESULT_TITLE = "📋 Список участников в теру"
 REJECTION_TEXT = "сорян бро вас не взяли в теру"
 COOLDOWN_SECONDS = 5 * 60
+PANEL_CHECK_SECONDS = 30
 MAX_MEMBERS = 20
 REVIEW_PAGE_SIZE = 4  # Четыре строки игроков и пятая для управления списком.
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -184,6 +184,8 @@ class VzpRecruitment:
         self.log = log
         self.lock = asyncio.Lock()
         self.ready = False
+        self._history_ready = False
+        self._last_delete_repair: float | None = None
         self.channel: discord.TextChannel | None = None
         self.panel_id: int | None = None
         self.last_result_id: int | None = None
@@ -192,8 +194,39 @@ class VzpRecruitment:
         self.session: Session | None = None
         self.blocked_until: dict[int, float] = {}
 
+    @staticmethod
+    def _can_read_history(channel: discord.TextChannel) -> bool:
+        member = channel.guild.me
+        permissions = channel.permissions_for(member) if member else None
+        return bool(permissions and permissions.view_channel and permissions.read_message_history)
+
+    async def _read_history(self, channel: discord.TextChannel) -> bool:
+        if not self._can_read_history(channel):
+            self.log(f"⚠️ ВЗП: нет права читать историю канала {channel.id}; стартовую очистку пропускаю.")
+            return False
+
+        panel_id = self.panel_id
+        latest_result = None
+        try:
+            async for message in channel.history(limit=None):
+                if latest_result is None and self._is_archived_result(message):
+                    latest_result = message
+                elif panel_id is None and self._is_own_panel(message):
+                    panel_id = message.id
+                if panel_id is not None and latest_result is not None:
+                    break
+        except (discord.HTTPException, OSError, asyncio.TimeoutError) as exc:
+            self.panel_id = panel_id
+            self.log(f"⚠️ ВЗП: не удалось прочитать историю канала {channel.id}; стартовую очистку пропускаю: {exc}")
+            return False
+
+        self.panel_id = panel_id
+        self.last_result_id = latest_result.id if latest_result is not None else None
+        self.last_approved_ids = published_member_ids(latest_result) if latest_result is not None else ()
+        return True
+
     async def initialize(self) -> None:
-        """Переиспользовать постоянную панель, сохранить итоги и убрать старое объявление."""
+        """Подготовить панель даже тогда, когда чтение старых сообщений временно недоступно."""
         if not self.channel_id or self.client.user is None:
             return
         async with self.lock:
@@ -204,33 +237,70 @@ class VzpRecruitment:
                 if not isinstance(channel, discord.TextChannel) or (self.guild_id and channel.guild.id != self.guild_id):
                     self.log(f"⚠️ ВЗП: {self.channel_id} должен быть текстовым каналом настроенного сервера.")
                     return
-                member = channel.guild.me
-                permissions = channel.permissions_for(member) if member else None
-                if not (permissions and permissions.view_channel and permissions.read_message_history):
-                    self.log(f"⚠️ Не удалось открыть канал ВЗП {self.channel_id}: нет доступа к истории сообщений.")
-                    return
                 self.channel = channel
-                self.panel_id = self.last_result_id = None
-                self.last_approved_ids = ()
-                bot_id = self.client.user.id
-                async for message in channel.history(limit=None):
-                    if message.author.id != bot_id:
-                        continue
-                    if is_result(message):
-                        if self.last_result_id is None:
-                            self.last_result_id = message.id
-                            self.last_approved_ids = published_member_ids(message)
-                    elif self.panel_id is None and has_button(message, START_BUTTON_ID):
-                        self.panel_id = message.id
-                    if self.last_result_id is not None and self.panel_id is not None:
-                        break
-
+                history_ready = await self._read_history(channel)
                 await self._ensure_panel(channel)
-            except (discord.HTTPException, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-                self.log(f"⚠️ Не удалось подготовить канал ВЗП {self.channel_id}: {exc}")
-                return  # Не удаляем историю, если не смогли найти сообщения для сохранения.
+            except (discord.HTTPException, OSError, asyncio.TimeoutError) as exc:
+                self._log_panel_error(exc)
+                return
             self.ready = True
-            await self._purge(channel)
+            self._history_ready = history_ready
+            if history_ready:
+                await self._purge(channel)
+
+    def _log_panel_error(self, exc: Exception) -> None:
+        self.log(f"⚠️ ВЗП: не удалось подготовить панель в канале {self.channel_id}: {exc}. "
+                 f"Повтор через {PANEL_CHECK_SECONDS} сек.")
+
+    async def watch_panel(self) -> None:
+        while not self.client.is_closed():
+            await self.client.wait_until_ready()
+            await self.check_panel()
+            await asyncio.sleep(PANEL_CHECK_SECONDS)
+
+    async def check_panel(self) -> None:
+        if not self.ready:
+            await self.initialize()
+            return
+        async with self.lock:
+            channel = self.channel
+            if channel is None:
+                return
+            can_read = self._can_read_history(channel)
+            try:
+                repair = self.panel_id is None
+                if not repair and can_read:
+                    try:
+                        message = await channel.fetch_message(self.panel_id)
+                    except discord.NotFound:
+                        self.panel_id = None
+                        repair = True
+                    else:
+                        repair = not self._is_own_panel(message) or not has_button(message, VOICE_BUTTON_ID)
+                if repair:
+                    await self._ensure_panel(channel)
+                if not self._history_ready and can_read and await self._read_history(channel):
+                    self._history_ready = True
+                    await self._purge(channel)
+            except (discord.HTTPException, OSError, asyncio.TimeoutError) as exc:
+                self._log_panel_error(exc)
+
+    async def panel_deleted(self, channel_id: int, message_ids: Iterable[int]) -> None:
+        if not self.channel_id or channel_id != self.channel_id:
+            return
+        async with self.lock:
+            if not self.ready or self.panel_id is None or self.panel_id not in message_ids:
+                return
+            self.panel_id = None
+            now = time.monotonic()
+            if self._last_delete_repair is not None and now - self._last_delete_repair < PANEL_CHECK_SECONDS:
+                self.log("⚠️ ВЗП: панель повторно удалена; восстановлю её при следующей проверке.")
+                return
+            self._last_delete_repair = now
+            try:
+                await self._ensure_panel(self.channel)
+            except (discord.HTTPException, OSError, asyncio.TimeoutError) as exc:
+                self._log_panel_error(exc)
 
     def _protected_ids(self) -> set[int]:
         active_id = self.session.message_id if self.session else None
@@ -240,10 +310,20 @@ class VzpRecruitment:
         bot = self.client.user
         return bot is not None and message.author.id == bot.id and is_result(message)
 
+    def _is_own_panel(self, message: discord.Message) -> bool:
+        bot = self.client.user
+        return (bot is not None and message.author.id == bot.id
+                and has_button(message, START_BUTTON_ID) and not is_result(message))
+
+    def _keep_message(self, message: discord.Message, keep: set[int]) -> bool:
+        return message.id in keep or self._is_archived_result(message) or self._is_own_panel(message)
+
     async def _purge(self, channel: discord.TextChannel) -> None:
+        if not self._history_ready:
+            return
         keep = self._protected_ids()
         try:
-            await channel.purge(limit=None, check=lambda msg: msg.id not in keep and not self._is_archived_result(msg),
+            await channel.purge(limit=None, check=lambda message: not self._keep_message(message, keep),
                                 reason="Выделенный канал сбора реакций на ВЗП")
         except discord.HTTPException as exc:
             self.log(f"⚠️ Не удалось очистить канал ВЗП {channel.id}: {exc}")
@@ -252,7 +332,7 @@ class VzpRecruitment:
         if not self.channel_id or message.channel.id != self.channel_id or not self.ready:
             return
         async with self.lock:
-            if self.ready and message.id not in self._protected_ids() and not self._is_archived_result(message):
+            if self.ready and not self._keep_message(message, self._protected_ids()):
                 await self._delete(message)
 
     async def _delete(self, message: discord.Message) -> None:
@@ -269,10 +349,13 @@ class VzpRecruitment:
             "view": StartView(self), "allowed_mentions": NO_MENTIONS,
         }
         if self.panel_id is not None:
-            with suppress(discord.NotFound):
+            try:
                 await channel.get_partial_message(self.panel_id).edit(**payload)
-                return
-        self.panel_id = (await channel.send(**payload)).id
+            except discord.NotFound:
+                self.panel_id = None
+        if self.panel_id is None:
+            self.panel_id = (await channel.send(**payload)).id
+        self.log(f"✅ ВЗП: панель {self.panel_id} готова в канале {channel.id}.")
 
     async def _render_announcement(self, channel: discord.TextChannel, session: Session, *, announce: bool = False) -> None:
         payload = {"embed": build_announcement(session), "view": SignupView(self, session),
@@ -309,7 +392,8 @@ class VzpRecruitment:
 
     def _is_control_message(self, message: discord.Message | None) -> bool:
         return message is not None and (
-            message.id == self.panel_id or (message.id == self.last_result_id and has_button(message, START_BUTTON_ID))
+            message.id == self.panel_id or self._is_own_panel(message)
+            or (message.id == self.last_result_id and has_button(message, START_BUTTON_ID))
         )
 
     async def start(self, interaction: discord.Interaction, *, from_panel: bool = False) -> None:
@@ -436,7 +520,7 @@ class VzpRecruitment:
         async with self.lock:
             if token is None:
                 message = interaction.message
-                if not self._is_control_message(message) or (self.session and message.id != self.panel_id):
+                if not self._is_control_message(message) or (self.session and message.id == self.last_result_id):
                     approved = None
                 else:
                     approved = self.session.approved_ids() if self.session else self.last_approved_ids

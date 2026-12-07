@@ -253,6 +253,51 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             await bot.on_message(managed)
         delete.assert_awaited_once_with(managed)
 
+    async def test_ready_starts_one_vzp_panel_watch_across_reconnects(self):
+        stop = asyncio.Event()
+
+        async def worker():
+            await stop.wait()
+
+        first = None
+        watch = mock.AsyncMock(side_effect=worker)
+        with (
+            mock.patch.multiple(
+                bot, checker_started=False, vzp_panel_task=None, VZP_CHANNEL_ID=self.channel.id,
+                CONTRACT_CHANNEL_ID=0, CAR_CHANNEL_ID=0, start_vzp_stats=mock.Mock(),
+                print_startup_diagnostics=mock.Mock(), log=mock.Mock(), sync_commands=mock.AsyncMock(),
+                notification_loop=mock.AsyncMock(), send_log=mock.AsyncMock(),
+            ),
+            mock.patch.object(bot.client, "add_view") as add_view,
+            mock.patch.object(bot.cars_store, "restore_timers", new_callable=mock.AsyncMock),
+            mock.patch.object(bot.vzp_recruitment, "initialize", new_callable=mock.AsyncMock),
+            mock.patch.object(bot.vzp_recruitment, "watch_panel", watch),
+        ):
+            try:
+                await bot.on_ready()
+                first = bot.vzp_panel_task
+                self.assertIsInstance(first, asyncio.Task)
+                await bot.on_ready()
+                self.assertIs(bot.vzp_panel_task, first)
+            finally:
+                stop.set()
+                if first is not None:
+                    await first
+        watch.assert_awaited_once_with()
+        add_view.assert_called_once()
+        self.assertIsInstance(add_view.call_args.args[0], bot.VzpStartView)
+
+    async def test_vzp_raw_delete_handlers_forward_only_vzp_channel_ids(self):
+        channel_id = self.channel.id
+        with mock.patch.object(bot, "VZP_CHANNEL_ID", channel_id), \
+                mock.patch.object(bot.vzp_recruitment, "panel_deleted", new_callable=mock.AsyncMock) as deleted:
+            await bot.on_raw_message_delete(mock.Mock(channel_id=channel_id + 1, message_id=10))
+            await bot.on_raw_bulk_message_delete(mock.Mock(channel_id=channel_id + 1, message_ids={10, 11}))
+            deleted.assert_not_awaited()
+            await bot.on_raw_message_delete(mock.Mock(channel_id=channel_id, message_id=10))
+            await bot.on_raw_bulk_message_delete(mock.Mock(channel_id=channel_id, message_ids={10, 11}))
+        self.assertEqual(deleted.await_args_list, [mock.call(channel_id, {10}), mock.call(channel_id, {10, 11})])
+
     async def test_respond_uses_followup_after_response_done(self):
         interaction = mock.Mock()
         interaction.response.is_done.return_value = True

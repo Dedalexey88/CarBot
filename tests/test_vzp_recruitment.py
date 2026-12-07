@@ -39,6 +39,8 @@ class FakeMessage:
         return [self.embed] if self.embed else []
 
     async def edit(self, **kwargs):
+        if self.deleted:
+            raise http_error(discord.NotFound, 404)
         self.edits.append(kwargs)
         for name in {"content", "embed", "view"} & kwargs.keys():
             setattr(self, name, kwargs[name])
@@ -216,46 +218,217 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         opened.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         return opened.edit_original_response.await_args.kwargs["view"]
 
-    async def test_initialize_keeps_existing_panel_and_all_own_results(self):
+    async def test_cleanup_keeps_own_panels_and_all_own_results(self):
         legacy = [self.channel.post(embed=discord.Embed(title=f"{icon} Сбор на ВЗП успешно {ending}!"))
                   for icon in ("⚔️", "🛡️") for ending in ("завершён", "завершен")]
         previous = self.post_result(50)
-        original_panel = self.channel.post(view=vzp.StartView(self.recruitment))
+        stored_panels = [self.channel.post(view=vzp.StartView(self.recruitment)) for _ in range(2)]
         result = self.post_result(51, view=vzp.StartView(self.recruitment))
-        forgery = self.channel.post(123, embed=discord.Embed(title=vzp.RESULT_TITLE), pinned=True)
+        forged_result = self.channel.post(123, embed=discord.Embed(title=vzp.RESULT_TITLE), pinned=True)
+        forged_panel = self.channel.post(123, view=vzp.StartView(self.recruitment))
         other = FakeChannel(123).post(456)
 
         await self.recruitment.initialize()
         panel = await self.canonical_panel(self.recruitment)
-        self.assertIs(panel, original_panel)
-        self.assertLess(panel.id, result.id)
+        self.assertIn(panel, stored_panels)
         self.assert_start_controls(result)
-        self.assertTrue(forgery.deleted)
+        self.assertTrue(forged_result.deleted)
+        self.assertTrue(forged_panel.deleted)
         self.assertEqual(self.channel.sends, [])
 
-        for message in [*legacy, previous, panel, result, other]:
+        new_own_panel = self.channel.post(view=vzp.StartView(self.recruitment))
+        new_forgery = self.channel.post(123, view=vzp.StartView(self.recruitment))
+        kept = [*legacy, previous, *stored_panels, result, new_own_panel]
+        for message in [*kept, new_forgery, other]:
             await self.recruitment.delete_extra(message)
-        duplicate_panel = self.channel.post(view=vzp.StartView(self.recruitment))
-        new_forgery = self.post_result(51, author_id=123)
-        await self.recruitment.delete_extra(duplicate_panel)
-        await self.recruitment.delete_extra(new_forgery)
-        self.assertTrue(duplicate_panel.deleted)
         self.assertTrue(new_forgery.deleted)
         self.assertFalse(other.deleted)
-        self.assertEqual(self.channel.live, [*legacy, previous, panel, result])
+        self.assertEqual(self.channel.live, kept)
         self.assertIsNone(self.channel.last_purge_limit)
-        await self.recruitment.initialize()  # Повторный on_ready не создаёт дубликаты.
+        await self.recruitment.initialize()  # Повторный on_ready не отправляет новую панель.
         self.assertEqual(self.channel.purges, 1)
-        self.assertEqual(self.channel.live, [*legacy, previous, panel, result])
+        self.assertEqual(self.channel.live, kept)
 
-    async def test_wrong_guild_or_unreadable_history_does_not_purge(self):
+    async def test_wrong_guild_does_not_publish_or_purge(self):
         old = self.channel.post(123)
-        await self.new_recruitment(guild_id=123).initialize()
+        wrong_guild = self.new_recruitment(guild_id=123)
+        await wrong_guild.initialize()
+        self.assertFalse(wrong_guild.ready)
         self.assertEqual(self.channel.live, [old])
-        with mock.patch.object(self.channel, "history", side_effect=http_error(discord.Forbidden, 403)):
-            await self.recruitment.initialize()
+        self.assertEqual(self.channel.sends, [])
         self.assertEqual(self.channel.purges, 0)
+
+    async def test_initialize_without_history_permission_still_publishes_panel(self):
+        result = self.post_result(50)
+        old = self.channel.post(123)
+        self.channel.permissions.read_message_history = False
+        with mock.patch.object(self.channel, "fetch_message", wraps=self.channel.fetch_message) as fetch:
+            await self.recruitment.initialize()
+            await self.recruitment.check_panel()
+        fetch.assert_not_awaited()
+        self.assertTrue(self.recruitment.ready)
+        panel = await self.canonical_panel(self.recruitment)
+        self.assertEqual(self.channel.live, [result, old, panel])
+        self.assertEqual(self.channel.purges, 0)
+        self.assertEqual(len(self.channel.sends), 1)
+        self.assert_no_mentions(self.channel.sends[0])
+
+        self.channel.permissions.read_message_history = True
+        await self.recruitment.check_panel()
+        self.assertIs(await self.canonical_panel(self.recruitment), panel)
+        self.assertEqual(self.recruitment.last_approved_ids, (50,))
+        self.assertEqual(self.channel.live, [result, panel])
+        self.assertEqual(self.channel.purges, 1)
+
+    async def test_check_panel_recovers_history_after_interrupted_startup_scan(self):
+        old_panel = self.channel.post(view=vzp.StartView(self.recruitment))
+        result = self.post_result(50, 51, view=vzp.StartView(self.recruitment))
+        junk = self.channel.post(123)
+
+        async def interrupted_history(*, limit):
+            yield junk
+            raise http_error(discord.HTTPException, 503)
+
+        with mock.patch.object(self.channel, "history", interrupted_history):
+            await self.recruitment.initialize()
+        self.assertTrue(self.recruitment.ready)
+        panel = await self.canonical_panel(self.recruitment)
+        self.assertEqual(self.channel.live, [old_panel, result, junk, panel])
+        self.assertEqual(self.channel.purges, 0)
+        self.assertEqual(len(self.channel.sends), 1)
+        self.assert_no_mentions(self.channel.sends[0])
+
+        await self.recruitment.check_panel()
+        self.assertIs(await self.canonical_panel(self.recruitment), panel)
+        self.assertEqual(self.recruitment.last_result_id, result.id)
+        self.assertEqual(self.recruitment.last_approved_ids, (50, 51))
+        self.assertEqual(self.channel.live, [old_panel, result, panel])
+        self.assertEqual(self.channel.purges, 1)
+        await self.recruitment.check_panel()
+        self.assertEqual(self.channel.purges, 1)
+        self.assertEqual(len(self.channel.sends), 1)
+
+    async def test_watch_panel_waits_for_ready_and_checks_every_thirty_seconds(self):
+        calls = mock.Mock(wait_ready=mock.AsyncMock(), check=mock.AsyncMock(), sleep=mock.AsyncMock())
+        with (
+            mock.patch.object(self.client, "is_closed", side_effect=[False, False, True]),
+            mock.patch.object(self.client, "wait_until_ready", calls.wait_ready),
+            mock.patch.object(self.recruitment, "check_panel", calls.check),
+            mock.patch.object(vzp.asyncio, "sleep", calls.sleep),
+        ):
+            await self.recruitment.watch_panel()
+        self.assertEqual(calls.mock_calls, [mock.call.wait_ready(), mock.call.check(), mock.call.sleep(30)] * 2)
+        for action in (calls.wait_ready, calls.check, calls.sleep):
+            self.assertEqual(action.await_count, 2)
+
+    async def test_check_panel_retries_initialize_after_failed_send(self):
+        result = self.post_result(50)
+        junk = self.channel.post(123)
+        temporary = http_error(discord.HTTPException, 503)
+        with mock.patch.object(self.channel, "send", side_effect=temporary) as send:
+            await self.recruitment.initialize()
+        send.assert_awaited_once()
         self.assertFalse(self.recruitment.ready)
+        self.assertEqual(self.channel.live, [result, junk])
+        self.assertEqual(self.channel.purges, 0)
+
+        await self.recruitment.check_panel()
+        self.assertTrue(self.recruitment.ready)
+        panel = await self.canonical_panel(self.recruitment)
+        self.assertEqual(self.channel.live, [result, panel])
+        self.assertEqual(len(self.channel.sends), 1)
+        self.assert_no_mentions(self.channel.sends[0])
+
+    async def test_check_panel_recreates_only_after_not_found(self):
+        await self.recruitment.initialize()
+        original = await self.canonical_panel(self.recruitment)
+        before = len(self.channel.sends)
+        temporary = http_error(discord.HTTPException, 503)
+        with mock.patch.object(self.channel, "fetch_message", side_effect=temporary) as fetch:
+            await self.recruitment.check_panel()
+        fetch.assert_awaited_once_with(original.id)
+        self.assertIs(await self.canonical_panel(self.recruitment), original)
+        self.assertEqual(len(self.channel.sends), before)
+
+        await original.delete()
+        await self.recruitment.check_panel()  # FakeChannel.fetch_message поднимает Discord NotFound.
+        replacement = await self.canonical_panel(self.recruitment)
+        self.assertNotEqual(replacement.id, original.id)
+        self.assertEqual(self.channel.live, [replacement])
+        self.assert_no_mentions(self.channel.sends[-1])
+        edits_before = len(replacement.edits)
+        await self.recruitment.check_panel()
+        self.assertIs(await self.canonical_panel(self.recruitment), replacement)
+        self.assertEqual(len(replacement.edits), edits_before)
+        self.assertEqual(len(self.channel.sends), before + 1)
+
+    async def test_check_panel_restores_missing_components_on_same_message(self):
+        await self.recruitment.initialize()
+        panel = await self.canonical_panel(self.recruitment)
+        before = len(self.channel.sends)
+        for missing in ("В Войс", None):
+            with self.subTest(missing=missing):
+                if missing is None:
+                    panel.view = None
+                else:
+                    panel.view.remove_item(button(panel.view, missing))
+                edits_before = len(panel.edits)
+                await self.recruitment.check_panel()
+                self.assertIs(await self.canonical_panel(self.recruitment), panel)
+                self.assertGreater(len(panel.edits), edits_before)
+                self.assert_no_mentions(panel.edits[-1])
+        self.assertEqual(self.channel.live, [panel])
+        self.assertEqual(len(self.channel.sends), before)
+
+    async def test_panel_deleted_restores_only_current_id_and_preserves_active_collection(self):
+        result = self.post_result(50)
+        await self.recruitment.initialize()
+        panel = await self.canonical_panel(self.recruitment)
+        announcement = await self.start()
+        await self.click(self.player, announcement.view, "Дать реаку")
+        session = self.recruitment.session
+        session.members[self.player.id].approved = True
+        deadline = vzp.time.time() + 60
+        self.recruitment.blocked_until[45] = deadline
+        before = len(self.channel.sends)
+
+        await self.recruitment.panel_deleted(self.channel.id + 1, {panel.id})
+        await self.recruitment.panel_deleted(self.channel.id, {result.id, announcement.id})
+        self.assertIs(await self.canonical_panel(self.recruitment), panel)
+        self.assertEqual(len(self.channel.sends), before)
+
+        await panel.delete()
+        ids = {panel.id, 999}
+        await self.recruitment.panel_deleted(self.channel.id, ids)
+        replacement = await self.canonical_panel(self.recruitment)
+        self.assertNotEqual(replacement.id, panel.id)
+        self.assertEqual(self.channel.live, [result, announcement, replacement])
+        self.assertIs(self.recruitment.session, session)
+        self.assertTrue(session.members[self.player.id].approved)
+        self.assertEqual(self.recruitment.blocked_until, {45: deadline})
+        self.assert_no_mentions(self.channel.sends[-1])
+
+        await self.recruitment.panel_deleted(self.channel.id, ids)
+        self.assertIs(await self.canonical_panel(self.recruitment), replacement)
+        self.assertEqual(len(self.channel.sends), before + 1)
+
+    async def test_check_panel_retries_failed_recovery_from_delete_event(self):
+        await self.recruitment.initialize()
+        original = await self.canonical_panel(self.recruitment)
+        original_id = original.id
+        await original.delete()
+        temporary = http_error(discord.HTTPException, 503)
+        with mock.patch.object(self.channel, "send", side_effect=temporary) as send:
+            await self.recruitment.panel_deleted(self.channel.id, {original_id})
+        send.assert_awaited_once()
+        self.assertEqual(self.channel.live, [])
+
+        await self.recruitment.check_panel()
+        replacement = await self.canonical_panel(self.recruitment)
+        self.assertNotEqual(replacement.id, original_id)
+        self.assertEqual(self.channel.live, [replacement])
+        self.assertEqual(len(self.channel.sends), 2)
+        self.assert_no_mentions(self.channel.sends[-1])
 
     async def test_only_roles_and_one_concurrent_start(self):
         await self.recruitment.initialize()
@@ -336,6 +509,7 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         extra = self.channel.post(321, pinned=True)
         await self.recruitment.delete_extra(extra)
         await self.recruitment.delete_extra(panel)
+        await self.recruitment.delete_extra(announcement)
         self.assertTrue(extra.deleted)
         self.assertEqual(self.channel.live, [legacy, previous, panel, announcement])
 

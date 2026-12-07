@@ -1473,6 +1473,7 @@ async def notification_loop() -> None:
 checker_started = False
 VZP_STATS_FILE = BASE_DIR / "vzp_capture_state.json"
 vzp_stats_task: asyncio.Task[None] | None = None
+vzp_panel_task: asyncio.Task[None] | None = None
 
 
 def start_vzp_stats() -> None:
@@ -1490,6 +1491,14 @@ def start_vzp_stats() -> None:
         watch_vzp_captures(client, VZP_STATS_CHANNEL_ID, VZP_STATS_FILE, log, session=bot_site_session),
         name="vzp-capture-stats",
     )
+
+
+def start_vzp_panel_watch() -> None:
+    global vzp_panel_task
+    if not VZP_CHANNEL_ID or (vzp_panel_task is not None and not vzp_panel_task.done()):
+        return
+    client.add_view(VzpStartView(vzp_recruitment))
+    vzp_panel_task = asyncio.create_task(vzp_recruitment.watch_panel(), name="vzp-panel-watch")
 
 
 def guild_object() -> Optional[discord.Object]:
@@ -1532,18 +1541,15 @@ def print_startup_diagnostics() -> None:
 async def on_ready() -> None:
     global checker_started
     log(f"✅ Бот {client.user} готов к работе!")
+    start_vzp_panel_watch()
     start_vzp_stats()
 
     if checker_started:
         log("🔄 Переподключение — фоновые задачи уже запущены.")
-        await vzp_recruitment.initialize()
         return
     checker_started = True
 
     print_startup_diagnostics()
-    if VZP_CHANNEL_ID:
-        client.add_view(VzpStartView(vzp_recruitment))
-        asyncio.create_task(vzp_recruitment.initialize(), name="vzp-recruitment-initialize")
     if CONTRACT_CHANNEL_ID:
         client.add_view(ContractStartView())
         await ensure_contract_panel()
@@ -1568,6 +1574,18 @@ async def on_message(message: discord.Message) -> None:
     if not CONTRACT_CHANNEL_ID or message.channel.id != CONTRACT_CHANNEL_ID:
         return
     await contract_message_handler(message)
+
+
+@client.event
+async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent) -> None:
+    if VZP_CHANNEL_ID and payload.channel_id == VZP_CHANNEL_ID:
+        await vzp_recruitment.panel_deleted(payload.channel_id, {payload.message_id})
+
+
+@client.event
+async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent) -> None:
+    if VZP_CHANNEL_ID and payload.channel_id == VZP_CHANNEL_ID:
+        await vzp_recruitment.panel_deleted(payload.channel_id, payload.message_ids)
 
 
 @client.event
