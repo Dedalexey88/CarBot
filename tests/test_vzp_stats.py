@@ -26,18 +26,22 @@ MVP_FIELD = f"🟠 {MVP_LABEL}"
 MVP_NAME_COLOR = "\x1b[1;33m"
 TEAM_LEADER_NAME_COLOR = "\x1b[1;35m"
 ANSI_RESET = "\x1b[0m"
-WIN_STATUS = f"\x1b[1;32mПОБЕДА{ANSI_RESET}"
-LOSS_STATUS = f"\x1b[1;31mПОРАЖЕНИЕ{ANSI_RESET}"
+WIN_COLOR = "\x1b[1;32m"
+LOSS_COLOR = "\x1b[1;31m"
+WIN_STATUS = f"{WIN_COLOR}ПОБЕДА{ANSI_RESET}"
+LOSS_STATUS = f"{LOSS_COLOR}ПОРАЖЕНИЕ{ANSI_RESET}"
 ATTACK_HEADING = "⚔️ АТАКА"
 DEFENSE_HEADING = "🛡️ ЗАЩИТА"
 OLD_REPORT_LABELS = (
     "Победа атакующих", "Победа защитников", "Атака:", "Защита:", "Победитель:", "Макс. игроков:",
     "WINNER", "Kills:", "Damage:", "HIT%:", "HS%:", "HS:", "Длительность:",
+    f"**{ATTACK_HEADING}**", f"**{DEFENSE_HEADING}**", "**АТАКА**", "**ЗАЩИТА**",
 )
 
 
-def section_prefix(heading, won):
-    return f"**{heading}**\n```ansi\n{WIN_STATUS if won else LOSS_STATUS}\n"
+def section_prefix(heading, team, won):
+    color, status = (WIN_COLOR, WIN_STATUS) if won else (LOSS_COLOR, LOSS_STATUS)
+    return f"```ansi\n{color}{heading} - {team}{ANSI_RESET}\n{status}\n"
 
 
 def strip_ansi(text):
@@ -171,9 +175,11 @@ class VzpPageTests(unittest.TestCase):
         self.assertCountEqual(embed.description.partition("\n\n")[0].splitlines(), [
             "Формат: до 8 на 8", PLAYED_AT, "Выебали за 3 мин",
         ])
-        self.assertIn(section_prefix(ATTACK_HEADING, False) + "ИГРОК", embed.description)
-        self.assertIn(section_prefix(DEFENSE_HEADING, True) + "ИГРОК", embed.description)
-        for label in (*OLD_REPORT_LABELS, "Команда A", CLAN):
+        self.assertIn(section_prefix(ATTACK_HEADING, "Команда A", False) + "ИГРОК", embed.description)
+        self.assertIn(section_prefix(DEFENSE_HEADING, CLAN, True) + "ИГРОК", embed.description)
+        self.assertEqual(embed.description.count("Команда A"), 1)
+        self.assertEqual(embed.description.count(CLAN), 1)
+        for label in OLD_REPORT_LABELS:
             self.assertNotIn(label, embed.description)
         plain = plain_table_text(embed.description)
         self.assertIn("ИГРОК K D DMG HIT% HS%", plain)
@@ -221,8 +227,11 @@ class VzpPageTests(unittest.TestCase):
                 self.assertCountEqual(embed.description.partition("\n\n")[0].splitlines(), [
                     "Формат: до 8 на 8", PLAYED_AT, "Выебали за 3 мин", AFK_LABEL,
                 ])
-                for heading, won in ((ATTACK_HEADING, clan_attacks), (DEFENSE_HEADING, not clan_attacks)):
-                    expected = section_prefix(heading, won) + "Состав не опубликован на сайте.\n```"
+                attacker, defender = (CLAN, RIVAL) if clan_attacks else (RIVAL, CLAN)
+                for heading, team, won in (
+                    (ATTACK_HEADING, attacker, clan_attacks), (DEFENSE_HEADING, defender, not clan_attacks),
+                ):
+                    expected = section_prefix(heading, team, won) + "Состав не опубликован на сайте.\n```"
                     self.assertIn(expected, embed.description)
                 self.assertEqual(embed.description.count(AFK_LABEL), 1)
 
@@ -394,16 +403,18 @@ class CapturePostTests(unittest.TestCase):
         self.assertCountEqual(embed.description.partition("\n\n")[0].splitlines(), [
             "Формат: до 5 на 5", "30.11.2026 22:51:32 → 30.11.2026 23:14:57",
         ])
-        attack = section_prefix(ATTACK_HEADING, False) + "ИГРОК"
-        defense = section_prefix(DEFENSE_HEADING, True) + "ИГРОК"
+        attack = section_prefix(ATTACK_HEADING, "Decepticons", False) + "ИГРОК"
+        defense = section_prefix(DEFENSE_HEADING, CLAN, True) + "ИГРОК"
         self.assertIn(attack, embed.description)
         self.assertIn(defense, embed.description)
         self.assertLess(embed.description.index(attack), embed.description.index(defense))
-        for label in (*OLD_REPORT_LABELS, "Decepticons", CLAN):
+        self.assertEqual(embed.description.count("Decepticons"), 1)
+        self.assertEqual(embed.description.count(CLAN), 1)
+        for label in OLD_REPORT_LABELS:
             self.assertNotIn(label, embed.description)
         self.assertEqual(colored_names(embed.description, MVP_NAME_COLOR), ["Lesha_Krug"])
         self.assertEqual(colored_names(embed.description, TEAM_LEADER_NAME_COLOR), ["Timur_Decepticonez"])
-        self.assertEqual(embed.description.count("\x1b"), 8)
+        self.assertEqual(embed.description.count("\x1b"), 12)
         plain = plain_table_text(embed.description)
         self.assertIn("ИГРОК K SHOTS DMG HIT% HS%", plain)
         self.assertIn("Timur_Decepticonez 0 63 97 22.2% 3.2%", plain)
@@ -425,8 +436,10 @@ class CapturePostTests(unittest.TestCase):
         self.assertIsNone(attachment)
         self.assertEqual(event, original)
         tables = [block.splitlines() for block in re.findall(r"```ansi\n(.*?)\n```", strip_ansi(embed.description), re.DOTALL)]
-        self.assertEqual([rows[0] for rows in tables], ["ПОРАЖЕНИЕ", "ПОБЕДА"])
-        ordered_rows = [[row.split()[0] for row in rows[2:]] for rows in tables]
+        self.assertEqual([rows[:2] for rows in tables], [
+            [f"{ATTACK_HEADING} - Decepticons", "ПОРАЖЕНИЕ"], [f"{DEFENSE_HEADING} - {CLAN}", "ПОБЕДА"],
+        ])
+        ordered_rows = [[row.split()[0] for row in rows[3:]] for rows in tables]
         ranks = ["More_Kills", "First_Tie", "Second_Tie", "Small", "Zero", "Unknown"]
         self.assertEqual(ordered_rows, [
             ["Atk_Highest", *[f"Atk_{rank}" for rank in ranks]],
@@ -434,7 +447,7 @@ class CapturePostTests(unittest.TestCase):
         ])
         self.assertEqual(colored_names(embed.description, MVP_NAME_COLOR), ["Atk_Highest"])
         self.assertEqual(colored_names(embed.description, TEAM_LEADER_NAME_COLOR), ["Def_More_Kills"])
-        self.assertEqual(embed.description.count("\x1b"), 8)
+        self.assertEqual(embed.description.count("\x1b"), 12)
 
     def test_team_leader_can_lack_kills_but_must_have_positive_known_damage(self):
         for with_mvp in (False, True):
@@ -456,10 +469,20 @@ class CapturePostTests(unittest.TestCase):
         event["isAttackerWin"] = True  # Статус определяется флагом, не старым полем winnerName.
         embed, attachment = stats.capture_post(event)
         self.assertIsNone(attachment)
-        self.assertIn(section_prefix(ATTACK_HEADING, True) + "ИГРОК", embed.description)
-        self.assertIn(section_prefix(DEFENSE_HEADING, False) + "ИГРОК", embed.description)
+        self.assertIn(section_prefix(ATTACK_HEADING, "Decepticons", True) + "ИГРОК", embed.description)
+        self.assertIn(section_prefix(DEFENSE_HEADING, CLAN, False) + "ИГРОК", embed.description)
         self.assertEqual(embed.description.count(WIN_STATUS), 1)
         self.assertEqual(embed.description.count(LOSS_STATUS), 1)
+
+    def test_team_heading_replaces_blank_names_and_sanitizes_ansi_and_backticks(self):
+        event = detail(str(uuid4()))
+        event.update(attackerName=" \x1b ", defenderName="Клан\x1b ```Север```")
+        embed, attachment = stats.capture_post(event)
+        self.assertIsNone(attachment)
+        self.assertIn(section_prefix(ATTACK_HEADING, "—", False) + "ИГРОК", embed.description)
+        self.assertIn(section_prefix(DEFENSE_HEADING, "Клан ′′′Север′′′", True) + "ИГРОК", embed.description)
+        self.assertNotIn("```Север```", embed.description)
+        self.assertEqual(embed.description.count("\x1b"), 12)
 
     def test_long_tables_keep_color_statuses_and_clean_sorted_txt(self):
         event = detail(str(uuid4()))
@@ -474,15 +497,17 @@ class CapturePostTests(unittest.TestCase):
             attachment.close()
         self.assertLessEqual(len(embed.description), 4096)
         self.assertIn("во вложении", embed.description)
-        self.assertIn(section_prefix(ATTACK_HEADING, False) + "```", embed.description)
-        self.assertIn(section_prefix(DEFENSE_HEADING, True) + "```", embed.description)
+        self.assertIn(section_prefix(ATTACK_HEADING, "Decepticons", False) + "```", embed.description)
+        self.assertIn(section_prefix(DEFENSE_HEADING, CLAN, True) + "```", embed.description)
         self.assertNotIn("ИГРОК", embed.description)
-        attack_header = f"{ATTACK_HEADING} — ПОРАЖЕНИЕ\nИГРОК"
-        defense_header = f"{DEFENSE_HEADING} — ПОБЕДА\nИГРОК"
+        attack_header = f"{ATTACK_HEADING} - Decepticons — ПОРАЖЕНИЕ\nИГРОК"
+        defense_header = f"{DEFENSE_HEADING} - {CLAN} — ПОБЕДА\nИГРОК"
         self.assertLess(report.index(attack_header), report.index("Timur_Decepticonez"))
         self.assertLess(report.index("Grisha_Decepticonov"), report.index(defense_header))
         self.assertLess(report.index(defense_header), report.index("Player_179"))
-        for label in (*OLD_REPORT_LABELS, "Decepticons", CLAN):
+        self.assertEqual(report.count("Decepticons"), 1)
+        self.assertEqual(report.count(CLAN), 1)
+        for label in OLD_REPORT_LABELS:
             self.assertNotIn(label, report)
         self.assertLess(report.index("Timur_Decepticonez"), report.index("Grisha_Decepticonov"))
         self.assertLess(report.index("Player_179"), report.index("Player_000"))
@@ -674,9 +699,9 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         report.to_reference.assert_called_once_with(fail_if_not_exists=False)
         empty_report.to_reference.assert_not_called()
         empty_embed = empty.kwargs["embed"]
-        self.assertIn(section_prefix(ATTACK_HEADING, True), empty_embed.description)
-        self.assertIn(section_prefix(DEFENSE_HEADING, False), empty_embed.description)
-        self.assertEqual(empty_embed.description.count("\x1b"), 4)
+        self.assertIn(section_prefix(ATTACK_HEADING, CLAN, True), empty_embed.description)
+        self.assertIn(section_prefix(DEFENSE_HEADING, RIVAL, False), empty_embed.description)
+        self.assertEqual(empty_embed.description.count("\x1b"), 8)
         self.assertNotIn(MVP_FIELD, [field.name for field in empty_embed.fields])
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), sorted([old, one_table, no_tables]))
 

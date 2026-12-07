@@ -482,12 +482,18 @@ def capture_post(event: dict[str, Any], *, show_mvp: bool = False) -> tuple[disc
     description = [discord.utils.escape_markdown(summary)]
     report = [f"{title}\n{summary}"]
     outcomes = []
-    for side, won, players in (
-        ("⚔️ АТАКА", attack_won, event["attackers"]),
-        ("🛡️ ЗАЩИТА", not attack_won, event["defenders"]),
+    for side, clan, won, players in (
+        ("⚔️ АТАКА", event.get("attackerName"), attack_won, event["attackers"]),
+        ("🛡️ ЗАЩИТА", event.get("defenderName"), not attack_won, event["defenders"]),
     ):
         outcome, outcome_color = ("ПОБЕДА", WIN_COLOR) if won else ("ПОРАЖЕНИЕ", LOSS_COLOR)
-        heading = f"**{side}**\n```ansi\n{outcome_color}{outcome}{ANSI_RESET}"
+        clan_name = _name(clan).replace("\x1b", "").strip() or "—"
+        label = f"{side} - {clan_name}"
+        code_label = label.replace("`", "′")
+        heading = (
+            f"```ansi\n{outcome_color}{code_label}{ANSI_RESET}\n"
+            f"{outcome_color}{outcome}{ANSI_RESET}"
+        )
         outcomes.append(f"{heading}\n```")
         players = sorted(players, key=_damage_rank, reverse=True)
         table = _table(players, current_site=from_page) if players else "Состав не опубликован на сайте."
@@ -502,7 +508,7 @@ def capture_post(event: dict[str, Any], *, show_mvp: bool = False) -> tuple[disc
             code = _table(players, current_site=from_page, highlight=highlight, team_leader=team_leader)
         code = code.replace("`", "′")
         description.append(f"{heading}\n{code}\n```")
-        report.append(f"{side} — {outcome}\n{table}")
+        report.append(f"{label} — {outcome}\n{table}")
 
     body = "\n\n".join(description)
     attachment = None
