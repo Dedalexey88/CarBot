@@ -275,18 +275,22 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch("vzp_stats.send_latest_capture_test", return_value=mock.Mock(jump_url=jump_url)) as send:
             await bot.vzp_stat_test_command.callback(interaction)
         interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-        send.assert_awaited_once_with(bot.client, stats_channel_id, guild_id=123)
+        from vzp_stats import bot_site_session
+
+        send.assert_awaited_once_with(bot.client, stats_channel_id, guild_id=123, session=bot_site_session)
         confirmation = interaction.followup.send.await_args
         self.assertIn(jump_url, confirmation.args[0])
         self.assertTrue(confirmation.kwargs["ephemeral"])
 
     async def test_vzp_stats_start_only_once(self):
+        from vzp_stats import bot_site_session
+
         stop = asyncio.Event()
         channel_id = 1563215036233682975
         with mock.patch("vzp_stats.watch_vzp_captures", side_effect=lambda *_: None) as watch, \
                 mock.patch.object(bot, "vzp_stats_task", None), \
                 mock.patch.object(bot, "VZP_STATS_CHANNEL_ID", channel_id):
-            async def fake_worker(*_):
+            async def fake_worker(*_, **__):
                 await stop.wait()
 
             watch.side_effect = fake_worker
@@ -296,7 +300,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(first, bot.vzp_stats_task)
             stop.set()
             await first
-            watch.assert_awaited_once_with(bot.client, channel_id, bot.VZP_STATS_FILE, bot.log)
+            watch.assert_awaited_once_with(bot.client, channel_id, bot.VZP_STATS_FILE, bot.log, session=bot_site_session)
 
 
 class ContractCleanupTests(unittest.IsolatedAsyncioTestCase):

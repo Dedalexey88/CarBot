@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 from uuid import UUID
 
 import discord
-from playwright.async_api import Browser, Error as BrowserError, Page, Playwright, async_playwright
+from playwright.async_api import Browser, Error as BrowserError, Page, Playwright, Route, async_playwright
 from playwright.async_api import TimeoutError as BrowserTimeout
 
 SITE_URL = "https://vzp-gta5rp.com"
@@ -57,6 +57,19 @@ class VzpDriverStartError(VzpSiteError):
     """Драйвер Playwright завершился до подключения браузера."""
 
 
+class VzpBrowserCrash(VzpSiteError):
+    """Chromium не удалось восстановить после падения вкладки или процесса."""
+
+
+async def _route_page_request(route: Route) -> None:
+    request = route.request
+    # Статистике нужны документ, скрипты и стили, но не изображения и подгрузка других страниц.
+    if request.resource_type in {"image", "media", "font"} or "next-router-prefetch" in request.headers:
+        await route.abort()
+    else:
+        await route.continue_()
+
+
 class VzpSite:
     """Читает историю семьи и карточки каптов в Chromium."""
 
@@ -64,10 +77,23 @@ class VzpSite:
         self.playwright = playwright
         self.browser: Browser | None = None
         self.page: Page | None = None
+        self._page_crashed = False
+
+    def _mark_crash(self, page: Page) -> None:
+        if page is self.page:
+            self._page_crashed = True
+
+    async def close(self) -> None:
+        browser, self.browser = self.browser, None
+        self.page = None
+        self._page_crashed = False
+        if browser is not None:
+            with suppress(BrowserError):
+                await browser.close()
 
     async def _get_page(self) -> Page:
-        if self.page is not None and not self.page.is_closed():
-            return self.page
+        if self._page_crashed:
+            await self.close()
         browser = self.browser
         if browser is None or not browser.is_connected():
             for channel in ("chrome", "msedge", None):
@@ -76,19 +102,19 @@ class VzpSite:
                     break
                 except BrowserError as exc:
                     if channel is None:
-                        raise VzpSiteError(
-                            "не удалось запустить браузер: нужен Chrome, Edge или `python -m playwright install chromium`"
-                        ) from exc
+                        detail = str(exc).split("\n", 1)[0]
+                        raise VzpSiteError(f"не удалось запустить Chromium: {detail}") from exc
             self.browser = browser
-        self.page = await browser.new_page()
+            self.page = None
+        if self.page is None or self.page.is_closed():
+            self.page = await browser.new_page()
+            self.page.on("crash", self._mark_crash)
+            await self.page.route("**/*", _route_page_request)
         return self.page
 
     async def _navigate(self, path: str) -> Page:
         page = await self._get_page()
-        try:
-            response = await page.goto(SITE_URL + path, wait_until="commit", timeout=24_000)
-        except BrowserError as exc:
-            raise VzpSiteError(f"не удалось открыть страницу ВЗП ({path})") from exc
+        response = await page.goto(SITE_URL + path, wait_until="commit", timeout=24_000)
         if response is None or not response.ok:
             status = f"HTTP {response.status}" if response else "нет ответа"
             raise VzpSiteError(f"сайт ВЗП вернул {status} для {path}")
@@ -96,27 +122,41 @@ class VzpSite:
             raise VzpSiteError(f"сайт ВЗП перенаправил запрос вместо страницы {path}")
         return page
 
+    async def _read_document(self, path: str, read: Callable[[Page], Awaitable[Any]]) -> Any:
+        for attempt in (1, 2):
+            action = "открыть"
+            try:
+                page = await self._navigate(path)
+                action = "прочитать"
+                return await read(page)
+            except BrowserError as exc:
+                detail = str(exc).split("\n", 1)[0]
+                crashed = (self._page_crashed or "crashed" in detail.casefold()
+                           or (self.browser is not None and not self.browser.is_connected()))
+                if not crashed:
+                    raise VzpSiteError(f"не удалось {action} страницу ВЗП ({path}): {detail}") from exc
+                await self.close()
+                if attempt == 2:
+                    raise VzpBrowserCrash(f"Chromium упал при чтении {path}: {detail}") from exc
+
     async def history(self) -> list[dict[str, Any]]:
-        page = await self._navigate(FAMILY_PATH)
-        try:
-            snapshot = await page.get_by_role("heading", name="История каптов", exact=True).evaluate(
+        async def read(page: Page) -> Any:
+            return await page.get_by_role("heading", name="История каптов", exact=True).evaluate(
                 HISTORY_DOM, timeout=12_000,
             )
-        except BrowserTimeout as exc:
-            raise VzpSiteError("на странице семьи не появился раздел «История каптов»") from exc
-        return _history_from_page(snapshot)
+
+        return _history_from_page(await self._read_document(FAMILY_PATH, read))
 
     async def capture(self, capture_id: str) -> dict[str, Any]:
         capture_id = str(UUID(capture_id))
-        page = await self._navigate(f"/vzp/{capture_id}")
-        # Страница может дорисовать составы после появления заголовка капта.
-        with suppress(BrowserTimeout):
-            await page.get_by_role("heading", name="Составы", exact=True).wait_for(timeout=12_000)
-        try:
-            snapshot = await page.locator("main h1").first.evaluate(CAPTURE_DOM, timeout=12_000)
-        except BrowserTimeout as exc:
-            raise VzpSiteError("не появилась публичная карточка капта") from exc
-        return _capture_from_page(capture_id, snapshot)
+
+        async def read(page: Page) -> Any:
+            # Страница может дорисовать составы после появления заголовка капта.
+            with suppress(BrowserTimeout):
+                await page.get_by_role("heading", name="Составы", exact=True).wait_for(timeout=12_000)
+            return await page.locator("main h1").first.evaluate(CAPTURE_DOM, timeout=12_000)
+
+        return _capture_from_page(capture_id, await self._read_document(f"/vzp/{capture_id}", read))
 
 
 def _history_from_page(snapshot: Any) -> list[dict[str, Any]]:
@@ -340,6 +380,8 @@ class CapturePublisher:
                 if event is None:
                     continue
                 await publish(capture_id, event)
+            except VzpBrowserCrash:
+                raise
             except (VzpSiteError, ValueError, KeyError, TypeError) as exc:
                 self.log(f"⚠️ Статистика ВЗП, капт {capture_id}: {exc}")
                 continue
@@ -363,9 +405,40 @@ async def _open_site() -> AsyncIterator[VzpSite]:
         try:
             yield site
         finally:
-            if site.browser is not None:
+            await site.close()
+
+
+class VzpSiteSession:
+    """Один браузер на экземпляр бота; навигация по общей вкладке последовательная."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._stack = AsyncExitStack()
+        self._site: VzpSite | None = None
+
+    @asynccontextmanager
+    async def use(self) -> AsyncIterator[VzpSite]:
+        async with self._lock:
+            if self._site is None:
+                self._site = await self._stack.enter_async_context(_open_site())
+            try:
+                yield self._site
+            except VzpBrowserCrash:
+                # Если перезапуск Chromium не помог, следующий запрос получит и новый драйвер.
                 with suppress(BrowserError):
-                    await site.browser.close()
+                    await self._close()
+                raise
+
+    async def _close(self) -> None:
+        self._site = None
+        await self._stack.aclose()
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._close()
+
+
+bot_site_session = VzpSiteSession()
 
 
 async def _stats_channel(client: discord.Client, channel_id: int) -> discord.abc.Messageable:
@@ -387,42 +460,48 @@ async def _send_capture(channel: discord.abc.Messageable, event: dict[str, Any],
     return await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
 
 
-async def send_latest_capture_test(client: discord.Client, channel_id: int, *,
-                                   guild_id: int | None) -> discord.Message | None:
+async def send_latest_capture_test(client: discord.Client, channel_id: int, *, guild_id: int | None,
+                                   session: VzpSiteSession | None = None) -> discord.Message | None:
     channel = await _stats_channel(client, channel_id)
     if guild_id is None or getattr(getattr(channel, "guild", None), "id", None) != guild_id:
         raise VzpSiteError("команда доступна только на сервере канала статистики ВЗП")
-    async with _open_site() as site:
+    async with (session.use() if session is not None else _open_site()) as site:
         for capture_id in _completed_ids(await site.history()):
             event = await _completed_capture(site, capture_id)
             if event is not None:
-                return await _send_capture(channel, event, test=True)
-    return None
+                break
+        else:
+            return None
+    return await _send_capture(channel, event, test=True)
 
 
 async def watch_vzp_captures(client: discord.Client, channel_id: int, state_path: Path,
-                             log: Callable[[str], None]) -> None:
+                             log: Callable[[str], None], *, session: VzpSiteSession | None = None) -> None:
     await client.wait_until_ready()
     publisher = CapturePublisher(state_path, log)
+    session = session if session is not None else VzpSiteSession()
 
     async def publish(capture_id: str, event: dict[str, Any]) -> None:
         await _send_capture(await _stats_channel(client, channel_id), event)
 
     loop = asyncio.get_running_loop()
-    while not client.is_closed():
-        try:
-            async with _open_site() as site:
-                log(f"✅ ВЗП: опрос истории семьи {FAMILY_ID} каждые {POLL_SECONDS} секунд → канал {channel_id}.")
-                while not client.is_closed():
-                    started = loop.time()
-                    try:
-                        await publisher.poll(site, publish)
-                    except (BrowserError, VzpSiteError, asyncio.TimeoutError, OSError, ValueError,
-                            KeyError, TypeError, discord.HTTPException) as exc:
-                        log(f"⚠️ Статистика ВЗП: {type(exc).__name__}: {exc}")
-                    await asyncio.sleep(max(0.0, POLL_SECONDS - (loop.time() - started)))
-        except VzpDriverStartError as exc:
-            log(f"⚠️ Статистика ВЗП: {exc} ({exc.__cause__}). Повтор через {DRIVER_RETRY_SECONDS} сек.")
-            await asyncio.sleep(DRIVER_RETRY_SECONDS)
-        else:
-            return
+    announced = False
+    try:
+        while not client.is_closed():
+            started = loop.time()
+            try:
+                async with session.use() as site:
+                    if not announced:
+                        log(f"✅ ВЗП: опрос истории семьи {FAMILY_ID} каждые {POLL_SECONDS} секунд → канал {channel_id}.")
+                        announced = True
+                    await publisher.poll(site, publish)
+            except VzpDriverStartError as exc:
+                log(f"⚠️ Статистика ВЗП: {exc} ({exc.__cause__}). Повтор через {DRIVER_RETRY_SECONDS} сек.")
+                await asyncio.sleep(DRIVER_RETRY_SECONDS)
+                continue
+            except (BrowserError, VzpSiteError, asyncio.TimeoutError, OSError, ValueError,
+                    KeyError, TypeError, discord.HTTPException) as exc:
+                log(f"⚠️ Статистика ВЗП: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(max(0.0, POLL_SECONDS - (loop.time() - started)))
+    finally:
+        await session.close()

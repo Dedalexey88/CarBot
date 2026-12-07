@@ -1,4 +1,5 @@
 """Офлайн-тесты истории каптов и отправки в Discord."""
+import asyncio
 import json
 import tempfile
 import unittest
@@ -104,6 +105,52 @@ class VzpNavigationTests(unittest.IsolatedAsyncioTestCase):
         page.get_by_role.assert_not_called()
 
 
+    def _launch_mock(self, *failures):
+        browsers = []
+        for failure in failures:
+            page = Mock(url=stats.SITE_URL + stats.FAMILY_PATH, is_closed=Mock(return_value=False))
+            page.goto = AsyncMock(return_value=SimpleNamespace(ok=True, status=200))
+            page.route = AsyncMock()
+            page.get_by_role.return_value.evaluate = AsyncMock(
+                side_effect=failure, return_value={"cards": [], "text": "Нет каптов"},
+            )
+            browser = Mock(new_page=AsyncMock(return_value=page), close=AsyncMock(),
+                           is_connected=Mock(return_value=True))
+            browsers.append(browser)
+        launch = AsyncMock(side_effect=browsers)
+        site = stats.VzpSite(SimpleNamespace(chromium=SimpleNamespace(launch=launch)))
+        self.addAsyncCleanup(site.close)
+        return site, launch, browsers
+
+    async def test_history_retries_on_fresh_chromium_when_target_crashes(self):
+        site, launch, (failed, active) = self._launch_mock(stats.BrowserError("Locator.evaluate: Target crashed"), None)
+        self.assertEqual(await site.history(), [])
+        self.assertEqual(launch.await_count, 2)
+        failed.close.assert_awaited_once()
+        active.close.assert_not_awaited()
+        self.assertIs(site.page, active.new_page.return_value)
+        active.new_page.return_value.route.assert_awaited_once_with("**/*", stats._route_page_request)
+
+    async def test_second_crash_clears_browser_and_reports_cause(self):
+        failure = stats.BrowserError("Locator.evaluate: Target crashed")
+        site, launch, browsers = self._launch_mock(failure, failure)
+        with self.assertRaisesRegex(stats.VzpBrowserCrash, "families/112217: .*Target crashed"):
+            await site.history()
+        self.assertEqual(launch.await_count, 2)
+        self.assertIsNone(site.page)
+        self.assertIsNone(site.browser)
+        for browser in browsers:
+            browser.close.assert_awaited_once()
+
+    async def test_navigation_error_preserves_cause_without_restarting(self):
+        page = Mock(goto=AsyncMock(side_effect=stats.BrowserError("Page.goto: net::ERR_NAME_NOT_RESOLVED")))
+        site = stats.VzpSite(Mock())
+        with patch.object(site, "_get_page", AsyncMock(return_value=page)):
+            with self.assertRaisesRegex(stats.VzpSiteError, "ERR_NAME_NOT_RESOLVED"):
+                await site.history()
+        page.goto.assert_awaited_once()
+
+
 class CapturePostTests(unittest.TestCase):
     def test_card_matches_the_website(self):
         embed, attachment = stats.capture_post(detail(str(uuid4())))
@@ -147,7 +194,8 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         self.path = Path(temp.name) / "state.json"
         self.log = Mock()
         self.publisher = stats.CapturePublisher(self.path, self.log)
-        self.site = SimpleNamespace(history=AsyncMock(return_value=[]), capture=AsyncMock(side_effect=detail), browser=None)
+        self.site = SimpleNamespace(history=AsyncMock(return_value=[]), capture=AsyncMock(side_effect=detail),
+                                    close=AsyncMock())
         self.publish = AsyncMock()
 
     async def test_first_poll_skips_archive_and_next_poll_publishes_once_after_restart(self):
@@ -227,7 +275,7 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         failed_driver = MagicMock()
         failed_driver.__aenter__.side_effect = Exception("Connection closed while reading from the driver")
         client = SimpleNamespace(wait_until_ready=AsyncMock(),
-                                 is_closed=Mock(side_effect=[False, False, False, True]))
+                                 is_closed=Mock(side_effect=[False, False, True]))
         with patch.object(stats, "async_playwright", side_effect=[failed_driver, MagicMock()]) as start, \
                 patch.object(stats, "VzpSite", return_value=self.site), \
                 patch.object(stats.asyncio, "sleep", new_callable=AsyncMock) as sleep:
@@ -236,6 +284,32 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         sleep.assert_any_await(stats.DRIVER_RETRY_SECONDS)
         self.site.history.assert_awaited_once()
         self.assertTrue(any("libatomic1" in call.args[0] for call in self.log.call_args_list))
+
+    async def test_manual_command_waits_for_shared_browser_and_reuses_driver(self):
+        capture_id = str(uuid4())
+        self.site.history.return_value = [match(capture_id)]
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123), send=AsyncMock())
+        client = SimpleNamespace(get_channel=Mock(return_value=channel))
+        session = stats.VzpSiteSession()
+        self.addAsyncCleanup(session.close)
+        entered = asyncio.Event()
+
+        async def manual():
+            entered.set()
+            return await stats.send_latest_capture_test(client, 456, guild_id=123, session=session)
+
+        with patch.object(stats, "async_playwright", return_value=MagicMock()) as start, \
+                patch.object(stats, "VzpSite", return_value=self.site):
+            async with session.use() as site:
+                self.assertIs(site, self.site)
+                task = asyncio.create_task(manual())
+                await entered.wait()
+                self.site.history.assert_not_awaited()
+                channel.send.assert_not_awaited()
+            self.assertIs(await task, channel.send.return_value)
+        start.assert_called_once()
+        self.site.history.assert_awaited_once()
+        channel.send.assert_awaited_once()
 
     async def test_manual_test_reports_driver_failure_without_sending(self):
         failed_driver = MagicMock()

@@ -1479,13 +1479,13 @@ def start_vzp_stats() -> None:
         return
 
     try:
-        from vzp_stats import watch_vzp_captures
+        from vzp_stats import bot_site_session, watch_vzp_captures
     except ImportError as exc:
         log(f"⚠️ Не запущена статистика ВЗП: установите зависимости из requirements.txt ({exc}).")
         return
 
     vzp_stats_task = asyncio.create_task(
-        watch_vzp_captures(client, VZP_STATS_CHANNEL_ID, VZP_STATS_FILE, log),
+        watch_vzp_captures(client, VZP_STATS_CHANNEL_ID, VZP_STATS_FILE, log, session=bot_site_session),
         name="vzp-capture-stats",
     )
 
@@ -1616,7 +1616,7 @@ async def vzp_stat_test_command(interaction: discord.Interaction) -> None:
         await respond(interaction, "⏳ Тест ВЗП уже выполняется. Попробуйте чуть позже.")
         return
     try:
-        from vzp_stats import BrowserError, VzpSiteError, send_latest_capture_test
+        from vzp_stats import BrowserError, VzpSiteError, bot_site_session, send_latest_capture_test
     except ImportError as exc:
         log(f"⚠️ Тест ВЗП: не установлены зависимости: {exc}")
         await respond(interaction, "❌ Не установлены зависимости для загрузки статистики ВЗП.")
@@ -1625,7 +1625,9 @@ async def vzp_stat_test_command(interaction: discord.Interaction) -> None:
     async with vzp_stat_test_lock:
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            message = await send_latest_capture_test(client, VZP_STATS_CHANNEL_ID, guild_id=interaction.guild_id)
+            message = await send_latest_capture_test(
+                client, VZP_STATS_CHANNEL_ID, guild_id=interaction.guild_id, session=bot_site_session,
+            )
         except VzpSiteError as exc:
             log(f"⚠️ Тест ВЗП: {exc}")
             await respond(interaction, f"❌ Тест ВЗП не выполнен: {exc}.")
