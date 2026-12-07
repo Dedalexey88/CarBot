@@ -1247,7 +1247,7 @@ async def contract_message_handler(message: discord.Message) -> None:
 
 
 vzp_recruitment = VzpRecruitment(
-    client, VZP_CHANNEL_ID, BASE_DIR / "vzp_recruitment_state.json", log,
+    client, VZP_CHANNEL_ID, log,
     guild_id=GUILD_ID, manager_role_ids=VZP_MANAGER_ROLE_IDS, voice_channel_id=VZP_VOICE_CHANNEL_ID,
 )
 
