@@ -27,9 +27,11 @@ POLL_SECONDS = 60
 DRIVER_RETRY_SECONDS = 60
 PENDING_LABELS = {"идёт", "идет", "в процессе"}
 MVP_LABEL = "СЦИ (Самый ценный игрок)"
-# Discord ANSI: жирный белый текст на оранжевом или фиолетовом фоне.
-MVP_NAME_COLOR = "\x1b[1;37;41m"
-TEAM_LEADER_NAME_COLOR = "\x1b[1;37;45m"
+# Discord ANSI: жирный цвет текста, без цветного фона.
+MVP_NAME_COLOR = "\x1b[1;33m"
+TEAM_LEADER_NAME_COLOR = "\x1b[1;35m"
+WIN_COLOR = "\x1b[1;32m"
+LOSS_COLOR = "\x1b[1;31m"
 ANSI_RESET = "\x1b[0m"
 
 # Сайт больше не отдаёт старый JSON API. Используем публичные ссылки и таблицы,
@@ -460,38 +462,33 @@ def capture_post(event: dict[str, Any], *, show_mvp: bool = False) -> tuple[disc
     """Карточка капта; длинные таблицы остаются во вложении."""
     mvp = _capture_mvp(event)
     title = _name(event.get("pointName") or event.get("map"))
-    attacker, defender = _name(event["attackerName"]), _name(event["defenderName"])
     attack_won = event["isAttackerWin"]
-    result = "Победа атакующих" if attack_won else "Победа защитников"
-    winner = _name(event["winnerName"] or (attacker if attack_won else defender))
     from_page = bool(event.get("playedAt"))
-    dates = event["playedAt"] if from_page else f"{_site_date(event['startedAt'])} → {_site_date(event['endedAt'])}"
-    mode = event.get("format") if from_page else f"Макс. игроков: {event['maxPlayers']}"
-    escape = discord.utils.escape_markdown
+    if from_page:
+        dates = event["playedAt"]
+        mode = event.get("format")
+    else:
+        dates = f"{_site_date(event['startedAt'])} → {_site_date(event['endedAt'])}"
+        size = event["maxPlayers"]
+        mode = f"Формат: до {size} на {size}"
 
-    def summary(format_name: Callable[[str], str]) -> str:
-        parts = [result, f"Атака: {format_name(attacker)}", f"Защита: {format_name(defender)}"]
-        if event.get("opponentAfk"):
-            parts.append("Команда соперников — АФК")
-        if mode:
-            parts.append(mode)
-        parts.extend((f"Победитель: {format_name(winner)}", dates))
-        if duration := event.get("duration"):
-            parts.append(duration)
-        return "\n".join(parts)
-
-    description = [summary(escape)]
-    report = [f"{title}\n{summary(str)}"]
-    for name, won, stats, players in (
-        (attacker, attack_won, event["attackerStats"], event["attackers"]),
-        (defender, not attack_won, event["defenderStats"], event["defenders"]),
+    details = [mode, dates]
+    duration = (event.get("duration") or "").strip().removeprefix("Длительность:").strip()
+    if duration:
+        details.append(f"Выебали за {duration}")
+    if event.get("opponentAfk"):
+        details.append("Команда соперников — АФК")
+    summary = "\n".join(line for line in details if line)
+    description = [discord.utils.escape_markdown(summary)]
+    report = [f"{title}\n{summary}"]
+    outcomes = []
+    for side, won, players in (
+        ("⚔️ АТАКА", attack_won, event["attackers"]),
+        ("🛡️ ЗАЩИТА", not attack_won, event["defenders"]),
     ):
-        totals = f"Kills: {stats['kills']}\nDamage: {stats['damage']}"
-        if from_page:
-            totals += f"\nHIT%: {stats['hitPercent']}\nHS%: {stats['hsPercent']}"
-        else:
-            totals += f"\nHS: {stats['headshots']}"
-        badge = "\nWINNER" if won else ""
+        outcome, outcome_color = ("ПОБЕДА", WIN_COLOR) if won else ("ПОРАЖЕНИЕ", LOSS_COLOR)
+        heading = f"**{side}**\n```ansi\n{outcome_color}{outcome}{ANSI_RESET}"
+        outcomes.append(f"{heading}\n```")
         players = sorted(players, key=_damage_rank, reverse=True)
         table = _table(players, current_site=from_page) if players else "Состав не опубликован на сайте."
         team_leader = next(
@@ -500,19 +497,17 @@ def capture_post(event: dict[str, Any], *, show_mvp: bool = False) -> tuple[disc
             None,
         )
         highlight = mvp.player if mvp and any(player is mvp.player for player in players) else None
+        code = table
         if highlight is not None or team_leader is not None:
             code = _table(players, current_site=from_page, highlight=highlight, team_leader=team_leader)
-            language = "ansi"
-        else:
-            code, language = table, ""
         code = code.replace("`", "′")
-        description.append(f"**{escape(name)}**{badge}\n{totals}\n```{language}\n{code}\n```")
-        report.append(f"{name}{badge}\n{totals}\n{table}")
+        description.append(f"{heading}\n{code}\n```")
+        report.append(f"{side} — {outcome}\n{table}")
 
     body = "\n\n".join(description)
     attachment = None
     if len(body.encode("utf-16-le")) // 2 > 4096:
-        body = f"{description[0]}\n\nПолная статистика обеих команд — во вложении."
+        body = "\n\n".join([description[0], *outcomes, "Полная статистика обеих команд — во вложении."])
         if mvp is not None:
             player_name = _name(mvp.player["charName"]).replace("\x1b", "")
             report.append(f"{MVP_LABEL}: {player_name}\nУбийств: {mvp.kills} · Урон: {mvp.damage}")
