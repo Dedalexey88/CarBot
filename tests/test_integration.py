@@ -244,6 +244,41 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             await bot.vzpgo_command.callback(interaction)
         start.assert_awaited_once_with(interaction)
 
+    async def test_vzp_maps_works_in_category_channels_and_threads(self):
+        category_id = 1523340894949081238
+        text = mock.Mock(spec=bot.discord.TextChannel, id=21, category_id=category_id)
+        forum = mock.Mock(spec=bot.discord.ForumChannel, id=22, category_id=category_id)
+        thread = mock.Mock(spec=bot.discord.Thread, id=23, parent_id=forum.id)
+        thread.parent = forum
+        recruitment = mock.Mock(spec=bot.discord.TextChannel, id=bot.VZP_CHANNEL_ID, category_id=category_id)
+        maps = [{"name": "Порт", "path": "port.png"}]
+
+        with mock.patch.object(bot, "get_vzp_maps", return_value=maps):
+            for channel, ephemeral in ((text, False), (thread, False), (recruitment, True)):
+                with self.subTest(channel=channel.id):
+                    interaction = mock.Mock(guild_id=123, channel_id=channel.id, channel=channel)
+                    interaction.response.send_message = mock.AsyncMock()
+                    await bot.vzp_maps_command.callback(interaction)
+
+                    interaction.response.send_message.assert_awaited_once()
+                    reply = interaction.response.send_message.await_args.kwargs
+                    self.assertEqual(reply["ephemeral"], ephemeral)
+                    self.assertEqual(reply["embed"].title, "🗺️ Карты VZP")
+                    self.assertEqual([button.label for button in reply["view"].children], ["Порт"])
+
+    async def test_vzp_maps_redirects_other_categories(self):
+        channel = mock.Mock(spec=bot.discord.TextChannel, id=27, category_id=999)
+        interaction = mock.Mock(guild_id=123, channel_id=channel.id, channel=channel)
+        interaction.response.is_done.return_value = False
+        interaction.response.send_message = mock.AsyncMock()
+        with mock.patch.object(bot, "get_vzp_maps") as maps:
+            await bot.vzp_maps_command.callback(interaction)
+        maps.assert_not_called()
+        interaction.response.send_message.assert_awaited_once()
+        reply = interaction.response.send_message.await_args
+        self.assertIn("<#1523340894949081238>", reply.args[0])
+        self.assertTrue(reply.kwargs["ephemeral"])
+
     async def test_vzp_cleanup_handler_targets_only_its_own_channel(self):
         user = mock.Mock(bot=False)
         managed = mock.Mock(author=user, channel=mock.Mock(id=bot.VZP_CHANNEL_ID))
@@ -261,10 +296,11 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         first = None
         watch = mock.AsyncMock(side_effect=worker)
+        start_best = mock.Mock()
         with (
             mock.patch.multiple(
                 bot, checker_started=False, vzp_panel_task=None, VZP_CHANNEL_ID=self.channel.id,
-                CONTRACT_CHANNEL_ID=0, CAR_CHANNEL_ID=0, start_vzp_stats=mock.Mock(),
+                CONTRACT_CHANNEL_ID=0, CAR_CHANNEL_ID=0, start_vzp_stats=mock.Mock(), start_vzp_best=start_best,
                 print_startup_diagnostics=mock.Mock(), log=mock.Mock(), sync_commands=mock.AsyncMock(),
                 notification_loop=mock.AsyncMock(), send_log=mock.AsyncMock(),
             ),
@@ -275,6 +311,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         ):
             try:
                 await bot.on_ready()
+                start_best.assert_called_once_with()
                 first = bot.vzp_panel_task
                 self.assertIsInstance(first, asyncio.Task)
                 await bot.on_ready()
@@ -326,6 +363,134 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         confirmation = interaction.followup.send.await_args
         self.assertIn(jump_url, confirmation.args[0])
         self.assertTrue(confirmation.kwargs["ephemeral"])
+
+    async def test_vzp_best_is_guild_only_defers_and_links_published_top(self):
+        from vzp_stats import bot_site_session
+
+        channel_id = 1563215036233682975
+        guild_id = 123
+        command = bot.vzp_best_command
+        self.assertEqual(command.name, "vzp_best")
+        self.assertTrue(command.guild_only)
+        interaction = mock.Mock(guild_id=guild_id)
+        interaction.response.defer = mock.AsyncMock()
+        interaction.response.is_done.return_value = True
+        interaction.followup.send = mock.AsyncMock()
+        jump_url = f"https://discord.com/channels/{guild_id}/{channel_id}/456"
+
+        async def publish(*args, **kwargs):
+            interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            return mock.Mock(jump_url=jump_url)
+
+        with (
+            mock.patch.object(bot, "VZP_STATS_CHANNEL_ID", channel_id),
+            mock.patch("vzp_stats.send_best_players", side_effect=publish) as send,
+        ):
+            await command.callback(interaction)
+        send.assert_awaited_once_with(bot.client, channel_id, guild_id=guild_id, session=bot_site_session, nonce=None)
+        interaction.followup.send.assert_awaited_once()
+        confirmation = interaction.followup.send.await_args
+        self.assertIn(jump_url, confirmation.args[0])
+        self.assertIs(confirmation.kwargs.get("ephemeral"), True)
+
+    async def test_vzp_best_does_not_publish_in_dm_or_when_disabled(self):
+        with mock.patch("vzp_stats.send_best_players") as send:
+            for guild_id, channel_id in ((None, 1563215036233682975), (123, 0)):
+                with self.subTest(guild_id=guild_id, channel_id=channel_id):
+                    interaction = mock.Mock(guild_id=guild_id)
+                    interaction.response.is_done.return_value = False
+                    interaction.response.defer = mock.AsyncMock()
+                    interaction.response.send_message = mock.AsyncMock()
+                    with mock.patch.object(bot, "VZP_STATS_CHANNEL_ID", channel_id):
+                        await bot.vzp_best_command.callback(interaction)
+                    interaction.response.defer.assert_not_awaited()
+                    interaction.response.send_message.assert_awaited_once()
+                    self.assertIs(interaction.response.send_message.await_args.kwargs.get("ephemeral"), True)
+            with (
+                mock.patch.object(bot, "VZP_STATS_CHANNEL_ID", 0),
+                mock.patch.object(bot.client, "wait_until_ready", new_callable=mock.AsyncMock) as ready,
+            ):
+                await bot.vzp_best_loop.coro()
+            ready.assert_not_awaited()
+        send.assert_not_awaited()
+
+    async def test_vzp_best_loop_runs_at_moscow_slots_and_uses_slot_nonce(self):
+        from vzp_stats import bot_site_session
+
+        channel_id = 1563215036233682975
+        self.assertEqual(bot.vzp_best_loop.time, [bot.dt.time(hour, tzinfo=bot.MOSCOW_TZ) for hour in (14, 23)])
+        afternoon = bot.dt.datetime(2026, 12, 7, 14, tzinfo=bot.MOSCOW_TZ)
+        evening = afternoon.replace(hour=23)
+        tomorrow = afternoon + bot.dt.timedelta(days=1)
+        runs = [
+            (afternoon, afternoon),
+            (afternoon.replace(minute=4), afternoon),
+            (evening, evening),
+            (tomorrow.replace(hour=2), evening),
+            (tomorrow, tomorrow),
+        ]
+        clock = mock.Mock(side_effect=[now for now, _ in runs])
+
+        async def wait_for_ready():
+            self.assertEqual(clock.call_count, ready.await_count)
+
+        ready = mock.AsyncMock(side_effect=wait_for_ready)
+
+        async def publish(*args, **kwargs):
+            self.assertEqual(ready.await_count, send.await_count)
+
+        with (
+            mock.patch.object(bot, "VZP_STATS_CHANNEL_ID", channel_id),
+            mock.patch.object(bot, "now_msk", clock),
+            mock.patch.object(bot.client, "wait_until_ready", ready),
+            mock.patch.object(bot, "log"),
+            mock.patch.object(bot.asyncio, "sleep", new_callable=mock.AsyncMock) as sleep,
+            mock.patch("vzp_stats.send_best_players", side_effect=publish) as send,
+        ):
+            for _ in runs:
+                await bot.vzp_best_loop.coro()
+        self.assertEqual(ready.await_count, len(runs))
+        sleep.assert_not_awaited()
+        self.assertEqual(send.await_args_list, [
+            mock.call(bot.client, channel_id, guild_id=None, session=bot_site_session, nonce=f"vzp-best-{slot:%Y%m%d%H%M}")
+            for _, slot in runs
+        ])
+
+    async def test_vzp_best_loop_retries_once_after_minute_with_same_nonce(self):
+        from vzp_stats import bot_site_session
+
+        channel_id = 1563215036233682975
+        slot = bot.dt.datetime(2026, 12, 7, 23, tzinfo=bot.MOSCOW_TZ)
+        temporary = bot.discord.HTTPException(mock.Mock(status=503, reason="Unavailable"), "test")
+        for second_attempt in (mock.Mock(), temporary):
+            with (
+                self.subTest(recovered=second_attempt is not temporary),
+                mock.patch.object(bot, "VZP_STATS_CHANNEL_ID", channel_id),
+                mock.patch.object(bot, "now_msk", return_value=slot),
+                mock.patch.object(bot.client, "wait_until_ready", new_callable=mock.AsyncMock) as ready,
+                mock.patch.object(bot, "log"),
+                mock.patch.object(bot.asyncio, "sleep", new_callable=mock.AsyncMock) as sleep,
+                mock.patch("vzp_stats.send_best_players", side_effect=[temporary, second_attempt]) as send,
+            ):
+                await bot.vzp_best_loop.coro()
+                ready.assert_awaited_once_with()
+                sleep.assert_awaited_once_with(60)
+                self.assertEqual(send.await_args_list, [
+                    mock.call(bot.client, channel_id, guild_id=None, session=bot_site_session, nonce="vzp-best-202612072300"),
+                ] * 2)
+
+    def test_start_vzp_best_is_singleton_and_zero_disables_it(self):
+        loop = mock.Mock(is_running=mock.Mock(return_value=False))
+        with mock.patch.object(bot, "vzp_best_loop", loop), mock.patch.object(bot, "log"):
+            with mock.patch.object(bot, "VZP_STATS_CHANNEL_ID", 0):
+                bot.start_vzp_best()
+            loop.start.assert_not_called()
+
+            with mock.patch.object(bot, "VZP_STATS_CHANNEL_ID", 1563215036233682975):
+                bot.start_vzp_best()
+                loop.is_running.return_value = True
+                bot.start_vzp_best()
+            loop.start.assert_called_once_with()
 
     async def test_vzp_stats_start_only_once(self):
         from vzp_stats import bot_site_session

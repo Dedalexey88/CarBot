@@ -5,12 +5,37 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 from uuid import uuid4
 
 import discord
 
 import vzp_stats as stats
+
+
+STATS_CHANNEL_ID = 1563215036233682975
+PLAYED_AT = "6 декабря 2026 г. в 21:19 МСК"
+CLAN = "Clan Soprano"
+RIVAL = "Команда А"
+AFK_LABEL = "Команда соперников — АФК"
+ROSTER_PLAYERS = {CLAN: "Soprano_Player", RIVAL: "Rival_Player"}
+
+
+BEST_ROSTER_URL = "https://vzp-gta5rp.com/families/112217?roster=best"
+
+
+def best_roster_snapshot():
+    columns = ["#", "ИГРОК", "ТОЧКИ\n▼", "УБИЙСТВА", "СМЕРТИ", "K/D", "УРОН", "ВИНРЕЙТ", "ПОСЛЕДНЯЯ ТОЧКА"]
+    rows = [
+        {"cells": ["1", "DT\nDanil Triger", "67", "54", "45", "1.20", "16\u00a0663", "35.8%", "27 сентября 2026 г."],
+         "href": "/players/1/849034"},
+        *(
+            {"cells": [str(rank), f"PL\nPlayer Rank {rank}", "70" if rank > 6 else "26", "15", "8", "1.88",
+                       "4 041", "59.0%", "28 сентября 2026 г."], "href": f"/players/1/{849040 + rank}"}
+            for rank in range(2, 9)
+        ),
+    ]
+    return {"columns": columns, "rows": rows}
 
 
 def match(capture_id, winner=False):
@@ -35,16 +60,46 @@ def detail(capture_id):
     }
 
 
+def roster_snapshot(*, clan_attacks=False, teams=(), table_key="team"):
+    attacker, defender = (CLAN, RIVAL) if clan_attacks else (RIVAL, CLAN)
+    attackers_score, defenders_score = (8, 1) if clan_attacks else (1, 8)
+    verdict = "ПОБЕДА АТАКИ" if clan_attacks else "ПОБЕДА ЗАЩИТЫ"
+    side = {attacker: "attacker", defender: "defender"}
+    return {
+        "title": "Ресторан KOI",
+        "text": (
+            f"Downtown\nРесторан KOI\n{PLAYED_AT}\nДлительность: 3 мин\nФормат: до 8 на 8\n"
+            f"AT\n{attacker}\nАТАКА · 8 ИГРОКОВ\n"
+            f"{attackers_score}\nУБИЙСТВА\n1 140\nУРОН\n16.2%\nHIT%\n6.4%\nHS%\n"
+            f"{attackers_score}\n:\n{defenders_score}\n{verdict}\nсчёт по убийствам\n"
+            f"DF\n{defender}\nЗАЩИТА · 8 ИГРОКОВ\n"
+            f"{defenders_score}\nУБИЙСТВА\n1 772\nУРОН\n21.5%\nHIT%\n11.9%\nHS%\n"
+            + ("Составы\n" if teams else "") + "Лента убийств"
+        ),
+        "tables": [
+            {
+                "team": team if table_key == "team" else None,
+                "side": side[team] if table_key == "side" else None,
+                "columns": ["Игрок", "K", "D", "Урон", "HIT%", "HS%"],
+                "rows": [[ROSTER_PLAYERS[team], "1", "0", "210", "19%", "7.9%"]],
+            }
+            for team in teams
+        ],
+    }
+
+
 class VzpPageTests(unittest.TestCase):
     def test_history_selects_finished_cards_in_site_order_and_deduplicates(self):
-        ongoing, latest, previous = (str(uuid4()) for _ in range(3))
+        ongoing, latest, partial, previous, afk = (str(uuid4()) for _ in range(5))
         snapshot = {"cards": [
             {"href": f"/vzp/{ongoing}", "text": "14:27\nАТАКА\nидёт\nЗАЩИТА"},
             {"href": f"/vzp/{latest}", "text": "21:19\nАТАКА\nVS\n3 мин\nЗАЩИТА"},
+            {"href": f"/vzp/{partial}", "text": "21:10\nАТАКА\nAFK\nЗАЩИТА"},
             {"href": f"/vzp/{previous}", "text": "20:56\nАТАКА\nVS\n2 мин\nЗАЩИТА"},
+            {"href": f"/vzp/{afk}", "text": "20:35\nАТАКА\nАФК\nЗАЩИТА"},
             {"href": f"/vzp/{latest}", "text": "21:19\nАТАКА\nVS\n3 мин\nЗАЩИТА"},
         ]}
-        self.assertEqual(stats._completed_ids(stats._history_from_page(snapshot)), [latest, previous])
+        self.assertEqual(stats._completed_ids(stats._history_from_page(snapshot)), [latest, partial, previous, afk])
         with self.assertRaises(stats.VzpSiteError):
             stats._history_from_page({"cards": [], "text": "Загрузка"})
         self.assertEqual(stats._history_from_page({"cards": [], "text": "История каптов\nНет каптов"}), [])
@@ -66,10 +121,14 @@ class VzpPageTests(unittest.TestCase):
         }
         event = stats._capture_from_page(capture_id, snapshot)
         self.assertFalse(event["isAttackerWin"])
+        self.assertIs(event["opponentAfk"], False)
         self.assertEqual(event["winnerName"], "Clan Soprano")
+        self.assertEqual([member["charName"] for member in event["attackers"]], ["Боец 1"])
+        self.assertEqual([member["charName"] for member in event["defenders"]], ["Боец 2"])
         self.assertEqual(event["attackerStats"]["damage"], "1\u00a0140")
         embed, attachment = stats.capture_post(event)
         self.assertIsNone(attachment)
+        self.assertNotIn(AFK_LABEL, embed.description)
         self.assertEqual(embed.url, f"{stats.SITE_URL}/vzp/{capture_id}")
         self.assertIn("6 декабря 2026 г. в 21:19 МСК", embed.description)
         self.assertIn("Длительность: 3 мин", embed.description)
@@ -82,7 +141,97 @@ class VzpPageTests(unittest.TestCase):
         self.assertIsNone(stats._capture_from_page(capture_id, snapshot)["isAttackerWin"])
 
 
+    def test_one_table_stays_on_its_side_and_only_missing_rival_is_afk(self):
+        for clan_attacks in (False, True):
+            attacker, defender = (CLAN, RIVAL) if clan_attacks else (RIVAL, CLAN)
+            for table_key in ("team", "side"):
+                for present_team in (CLAN, RIVAL):
+                    with self.subTest(clan_attacks=clan_attacks, table_key=table_key, present_team=present_team):
+                        snapshot = roster_snapshot(clan_attacks=clan_attacks, teams=(present_team,), table_key=table_key)
+                        event = stats._capture_from_page(str(uuid4()), snapshot)
+                        self.assertEqual((event["attackerName"], event["defenderName"]), (attacker, defender))
+                        self.assertIs(event["isAttackerWin"], clan_attacks)
+                        for team, key in ((attacker, "attackers"), (defender, "defenders")):
+                            players = [ROSTER_PLAYERS[team]] if team == present_team else []
+                            self.assertEqual([member["charName"] for member in event[key]], players)
+
+                        rival_is_missing = present_team == CLAN
+                        self.assertIs(event["opponentAfk"], rival_is_missing)
+                        embed, attachment = stats.capture_post(event)
+                        self.assertIsNone(attachment)
+                        self.assertEqual(embed.description.count(AFK_LABEL), int(rival_is_missing))
+                        self.assertIn(ROSTER_PLAYERS[present_team], embed.description)
+
+    def test_finished_capture_without_tables_retains_result_and_date_and_marks_afk(self):
+        for clan_attacks in (False, True):
+            with self.subTest(clan_attacks=clan_attacks):
+                event = stats._capture_from_page(str(uuid4()), roster_snapshot(clan_attacks=clan_attacks))
+                self.assertIs(event["isAttackerWin"], clan_attacks)
+                self.assertEqual(event["winnerName"], CLAN)
+                self.assertEqual(event["playedAt"], PLAYED_AT)
+                self.assertEqual((event["attackers"], event["defenders"]), ([], []))
+                self.assertIs(event["opponentAfk"], True)
+                embed, attachment = stats.capture_post(event)
+                self.assertIsNone(attachment)
+                self.assertIn(PLAYED_AT, embed.description)
+                self.assertIn(f"Победитель: {CLAN}", embed.description)
+                self.assertEqual(embed.description.count(AFK_LABEL), 1)
+
+
+class BestRosterTests(unittest.TestCase):
+    def test_best_roster_preserves_site_order_and_strips_avatar_initials(self):
+        players = stats._best_players_from_page(best_roster_snapshot())
+        self.assertEqual(stats.BEST_PLAYERS_LIMIT, 6)
+        self.assertEqual([player["name"] for player in players], ["Danil Triger", *[f"Player Rank {i}" for i in range(2, 7)]])
+        first = {**players[0], "damage": players[0]["damage"].replace("\u00a0", " ")}
+        self.assertEqual(first, {
+            "name": "Danil Triger", "points": "67", "kills": "54", "deaths": "45", "kd": "1.20",
+            "damage": "16 663", "winrate": "35.8%", "last_point": "27 сентября 2026 г.",
+            "profile_url": "https://vzp-gta5rp.com/players/1/849034",
+        })
+
+    def test_empty_or_invalid_best_roster_is_reported_as_site_error(self):
+        snapshot = best_roster_snapshot()
+        bad_snapshots = {
+            "missing table": None,
+            "empty rows": {**snapshot, "rows": []},
+            "missing column": {**snapshot, "columns": snapshot["columns"][:-1]},
+            "incomplete row": {**snapshot, "rows": [{"cells": ["1"], "href": "/players/1/849034"}]},
+        }
+        for label, bad in bad_snapshots.items():
+            with self.subTest(label=label), self.assertRaises(stats.VzpSiteError):
+                stats._best_players_from_page(bad)
+
+    def test_best_roster_embed_links_tab_and_shows_one_field_per_rank(self):
+        players = stats._best_players_from_page(best_roster_snapshot())
+        embed = stats.best_players_post(players)
+        self.assertIsInstance(embed, discord.Embed)
+        self.assertEqual(embed.url, BEST_ROSTER_URL)
+        self.assertEqual(len(embed.fields), 6)
+        for entry, field in zip(players, embed.fields):
+            self.assertIn(entry["name"], field.name)
+        first = embed.fields[0].value.replace("\u00a0", " ")
+        for visible in ("67", "54", "45", "1.20", "16 663", "35.8%", "27 сентября 2026 г.", players[0]["profile_url"]):
+            self.assertIn(visible, first)
+
+
 class VzpNavigationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_best_players_opens_best_tab_and_evaluates_roster_dom(self):
+        page = Mock(url=BEST_ROSTER_URL, goto=AsyncMock(return_value=SimpleNamespace(ok=True, status=200)))
+        heading = page.get_by_role.return_value
+        heading.wait_for = AsyncMock()
+        heading.evaluate = AsyncMock(return_value=best_roster_snapshot())
+        site = stats.VzpSite(Mock())
+        with patch.object(site, "_get_page", AsyncMock(return_value=page)):
+            players = await site.best_players()
+        self.assertEqual(stats.BEST_PATH, stats.FAMILY_PATH + "?roster=best")
+        page.goto.assert_awaited_once_with(BEST_ROSTER_URL, wait_until="commit", timeout=24000)
+        page.get_by_role.assert_any_call("heading", name="Состав семьи", exact=True)
+        heading.evaluate.assert_awaited_once()
+        self.assertEqual(heading.evaluate.await_args.args[0], stats.BEST_ROSTER_DOM)
+        self.assertEqual(len(players), 6)
+        self.assertEqual(players[0]["name"], "Danil Triger")
+
     async def test_history_opens_new_family_page_and_waits_for_section(self):
         page = Mock(url=f"{stats.SITE_URL}/families/{stats.FAMILY_ID}")
         page.goto = AsyncMock(return_value=SimpleNamespace(ok=True, status=200))
@@ -156,6 +305,7 @@ class CapturePostTests(unittest.TestCase):
         embed, attachment = stats.capture_post(detail(str(uuid4())))
         self.assertIsNone(attachment)
         self.assertEqual(embed.title, "Стройка Alta")
+        self.assertNotIn(AFK_LABEL, embed.description)
         expected = (
             "Победа защитников\nАтака: Decepticons\nЗащита: Clan Soprano\nМакс. игроков: 5\n"
             "Победитель: Clan Soprano\n30.11.2026 22:51:32 → 30.11.2026 23:14:57"
@@ -187,6 +337,45 @@ class CapturePostTests(unittest.TestCase):
         attachment.close()
 
 
+class BestRosterPublisherTests(unittest.IsolatedAsyncioTestCase):
+    async def test_send_best_players_reuses_site_and_only_adds_nonce_for_auto(self):
+        players = stats._best_players_from_page(best_roster_snapshot())
+        site = SimpleNamespace(best_players=AsyncMock(return_value=players), close=AsyncMock())
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123), send=AsyncMock())
+        client = SimpleNamespace(get_channel=Mock(return_value=channel))
+        session = stats.VzpSiteSession()
+        self.addAsyncCleanup(session.close)
+        nonce = "vzp-best-20261207-14"
+        with (
+            patch.object(stats, "async_playwright", return_value=MagicMock()) as driver,
+            patch.object(stats, "VzpSite", return_value=site),
+        ):
+            manual = await stats.send_best_players(client, STATS_CHANNEL_ID, guild_id=123, session=session)
+            automatic = await stats.send_best_players(client, STATS_CHANNEL_ID, session=session, nonce=nonce)
+
+        self.assertIs(manual, channel.send.return_value)
+        self.assertIs(automatic, channel.send.return_value)
+        driver.assert_called_once_with()
+        self.assertEqual(site.best_players.await_count, 2)
+        client.get_channel.assert_any_call(STATS_CHANNEL_ID)
+        manual_payload, auto_payload = [send.kwargs for send in channel.send.await_args_list]
+        self.assertNotIn("nonce", manual_payload)
+        self.assertEqual(auto_payload["nonce"], nonce)
+        for payload in (manual_payload, auto_payload):
+            self.assertEqual(payload["allowed_mentions"].to_dict(), {"parse": []})
+            self.assertEqual(payload["embed"].url, BEST_ROSTER_URL)
+            self.assertEqual(len(payload["embed"].fields), 6)
+
+    async def test_send_best_players_rejects_another_guild_before_opening_site(self):
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123), send=AsyncMock())
+        client = SimpleNamespace(get_channel=Mock(return_value=channel))
+        with patch.object(stats, "async_playwright") as driver:
+            with self.assertRaises(stats.VzpSiteError):
+                await stats.send_best_players(client, STATS_CHANNEL_ID, guild_id=987)
+        driver.assert_not_called()
+        channel.send.assert_not_awaited()
+
+
 class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -215,7 +404,7 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         await restarted.poll(self.site, self.publish)
         self.assertEqual(self.publish.await_count, 2)
 
-    async def test_pending_capture_is_sent_only_after_full_details_arrive(self):
+    async def test_pending_capture_is_sent_only_after_result_and_date_arrive(self):
         pending = str(uuid4())
         self.site.history.return_value = [match(pending, None)]
         await self.publisher.poll(self.site, self.publish)
@@ -223,10 +412,12 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
 
         self.site.history.return_value = [match(pending, False)]
         self.site.capture.side_effect = None
-        self.site.capture.return_value = {**detail(pending), "endedAt": None}
-        await self.publisher.poll(self.site, self.publish)
-        self.publish.assert_not_awaited()
-        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [])
+        for absent in ("isAttackerWin", "endedAt"):
+            with self.subTest(absent=absent):
+                self.site.capture.return_value = {**detail(pending), absent: None}
+                await self.publisher.poll(self.site, self.publish)
+                self.publish.assert_not_awaited()
+                self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [])
 
         self.site.capture.return_value = detail(pending)
         await self.publisher.poll(self.site, self.publish)
@@ -270,6 +461,62 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["embed"].title, "Стройка Alta")
         self.assertEqual(payload["allowed_mentions"].to_dict()["parse"], [])
         self.assertEqual(payload["nonce"], new.replace("-", "")[:24])
+
+    async def test_worker_posts_new_partial_captures_once_to_the_stats_channel(self):
+        old, one_table, no_tables = (str(uuid4()) for _ in range(3))
+        current = [match(no_tables, True), match(one_table), match(old), match(one_table)]
+        self.site.history.side_effect = [[match(old)], current, current]
+        events = {
+            one_table: stats._capture_from_page(one_table, roster_snapshot(teams=(CLAN,))),
+            no_tables: stats._capture_from_page(no_tables, roster_snapshot(clan_attacks=True)),
+        }
+        self.site.capture.side_effect = events.__getitem__
+        channel = Mock(spec=discord.TextChannel, send=AsyncMock())
+        client = SimpleNamespace(
+            wait_until_ready=AsyncMock(), is_closed=Mock(side_effect=[False, False, False, True]),
+            get_channel=Mock(return_value=channel), fetch_channel=AsyncMock(),
+        )
+        with (
+            patch.object(stats, "async_playwright", return_value=MagicMock()),
+            patch.object(stats, "VzpSite", return_value=self.site),
+            patch.object(stats.asyncio, "sleep", new_callable=AsyncMock),
+        ):
+            await stats.watch_vzp_captures(client, STATS_CHANNEL_ID, self.path, self.log)
+
+        self.assertEqual(self.site.history.await_count, 3)
+        self.assertEqual(self.site.capture.await_args_list, [call(one_table), call(no_tables)])
+        self.assertEqual({lookup.args[0] for lookup in client.get_channel.call_args_list}, {STATS_CHANNEL_ID})
+        self.assertEqual(channel.send.await_count, 2)
+        for capture_id, sent in zip((one_table, no_tables), channel.send.await_args_list):
+            with self.subTest(capture_id=capture_id):
+                payload = sent.kwargs
+                self.assertEqual(payload["embed"].url, f"{stats.SITE_URL}/vzp/{capture_id}")
+                self.assertEqual(payload["embed"].description.count(AFK_LABEL), 1)
+                self.assertEqual(payload["allowed_mentions"].to_dict()["parse"], [])
+                self.assertEqual(payload["nonce"], capture_id.replace("-", "")[:24])
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), sorted([old, one_table, no_tables]))
+
+    async def test_worker_counts_poll_time_towards_the_minute_and_clamps_overrun(self):
+        client = SimpleNamespace(
+            wait_until_ready=AsyncMock(), is_closed=Mock(side_effect=[False, False, False, True]),
+            get_channel=Mock(), fetch_channel=AsyncMock(),
+        )
+        session = stats.VzpSiteSession()
+        # Опросы заняли 0, 7 и 65 секунд. Реальные часы и sleep не используются.
+        clock = Mock(side_effect=[0.0, 0.0, 60.0, 67.0, 120.0, 185.0])
+        timer = SimpleNamespace(get_running_loop=lambda: SimpleNamespace(time=clock),
+                                sleep=AsyncMock(), TimeoutError=asyncio.TimeoutError)
+        with (
+            patch.object(stats, "async_playwright", return_value=MagicMock()),
+            patch.object(stats, "VzpSite", return_value=self.site),
+            patch.object(stats, "asyncio", timer),
+        ):
+            await stats.watch_vzp_captures(client, STATS_CHANNEL_ID, self.path, self.log, session=session)
+
+        self.assertEqual(timer.sleep.await_args_list, [call(60), call(53), call(0)])
+        self.assertEqual(self.site.history.await_count, 3)
+        client.get_channel.assert_not_called()
+        client.fetch_channel.assert_not_awaited()
 
     async def test_worker_retries_after_driver_dies_on_startup(self):
         failed_driver = MagicMock()
@@ -324,25 +571,30 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(caught.exception.__cause__, failure)
         channel.send.assert_not_awaited()
 
-    async def test_manual_test_uses_latest_completed_capture_without_dedupe(self):
+    async def test_manual_test_uses_latest_completed_partial_capture_without_dedupe(self):
         pending, incomplete, latest, older = (str(uuid4()) for _ in range(4))
         self.site.history.return_value = [match(pending, None), match(incomplete), match(latest), match(older)]
-        self.site.capture.side_effect = lambda capture_id: (
-            {**detail(capture_id), "endedAt": None} if capture_id == incomplete else detail(capture_id)
-        )
-        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123))
-        channel.send = AsyncMock()
+        captures = {
+            incomplete: {**detail(incomplete), "endedAt": None},
+            latest: stats._capture_from_page(latest, roster_snapshot(teams=(CLAN,))),
+            older: detail(older),
+        }
+        self.site.capture.side_effect = captures.__getitem__
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123), send=AsyncMock())
         client = SimpleNamespace(get_channel=Mock(return_value=channel))
         with patch.object(stats, "async_playwright", return_value=MagicMock()), \
                 patch.object(stats, "VzpSite", return_value=self.site):
             for _ in range(2):
-                self.assertIs(await stats.send_latest_capture_test(client, 456, guild_id=123), channel.send.return_value)
-        self.assertEqual([call.args[0] for call in self.site.capture.await_args_list], [incomplete, latest] * 2)
+                message = await stats.send_latest_capture_test(client, STATS_CHANNEL_ID, guild_id=123)
+                self.assertIs(message, channel.send.return_value)
+        self.assertEqual(self.site.capture.await_args_list, [call(incomplete), call(latest)] * 2)
         self.assertEqual(channel.send.await_count, 2)
-        payload = channel.send.await_args.kwargs
-        self.assertIn("Тестовая статистика ВЗП", payload["content"])
-        self.assertEqual(payload["embed"].title, "Стройка Alta")
-        self.assertNotIn("nonce", payload)
+        for sent in channel.send.await_args_list:
+            payload = sent.kwargs
+            self.assertEqual(payload["content"], "🧪 **Тестовая статистика ВЗП**")
+            self.assertEqual(payload["embed"].url, f"{stats.SITE_URL}/vzp/{latest}")
+            self.assertIn(AFK_LABEL, payload["embed"].description)
+            self.assertNotIn("nonce", payload)
         self.assertFalse(self.path.exists())
 
     async def test_manual_test_cannot_send_to_another_guild(self):

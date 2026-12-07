@@ -6,6 +6,7 @@ import datetime as dt
 import io
 import json
 import os
+import re
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -17,8 +18,11 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 
 SITE_URL = "https://vzp-gta5rp.com"
 FAMILY_ID = 112217
+FAMILY_NAME = "Clan Soprano"
 FAMILY_PATH = f"/families/{FAMILY_ID}"
-POLL_SECONDS = 30
+BEST_PATH = f"{FAMILY_PATH}?roster=best"
+BEST_PLAYERS_LIMIT = 6
+POLL_SECONDS = 60
 DRIVER_RETRY_SECONDS = 60
 PENDING_LABELS = {"идёт", "идет", "в процессе"}
 
@@ -34,17 +38,33 @@ HISTORY_DOM = """heading => {
     };
 }"""
 
+BEST_ROSTER_DOM = """(heading, limit) => {
+    const table = heading.closest('section')?.querySelector('table');
+    if (!table) return null;
+    return {
+        columns: Array.from(table.querySelectorAll('thead th'), th => th.innerText.trim()),
+        rows: Array.from(table.querySelectorAll('tbody tr')).slice(0, limit).map(row => ({
+            cells: Array.from(row.cells, cell => cell.innerText.trim()),
+            href: row.querySelector('a[href^="/players/"]')?.getAttribute('href') ?? null,
+        })),
+    };
+}"""
+
 CAPTURE_DOM = """heading => {
     const main = heading.closest('main');
     const rosters = Array.from(main.querySelectorAll('h2'))
         .find(h => h.textContent.trim() === 'Составы')?.closest('section');
     return {
         title: heading.innerText.trim(), text: main.innerText,
-        tables: Array.from(rosters?.querySelectorAll('table') ?? [], table => ({
-            columns: Array.from(table.querySelectorAll('thead th'), th => th.innerText.trim()),
-            rows: Array.from(table.querySelectorAll('tbody tr'), tr => Array.from(tr.cells, td =>
-                (td.querySelector('a[href^="/players/"]')?.textContent ?? td.innerText).trim())),
-        })),
+        tables: Array.from(rosters?.querySelectorAll('table') ?? [], table => {
+            const [team, badge] = (table.parentElement?.innerText ?? '').trim().split('\\n', 2).map(line => line.trim());
+            return {
+                team, side: badge === 'ATK' ? 'attacker' : badge === 'DEF' ? 'defender' : null,
+                columns: Array.from(table.querySelectorAll('thead th'), th => th.innerText.trim()),
+                rows: Array.from(table.querySelectorAll('tbody tr'), tr => Array.from(tr.cells, td =>
+                    (td.querySelector('a[href^="/players/"]')?.textContent ?? td.innerText).trim())),
+            };
+        }),
     };
 }"""
 
@@ -147,6 +167,14 @@ class VzpSite:
 
         return _history_from_page(await self._read_document(FAMILY_PATH, read))
 
+    async def best_players(self) -> list[dict[str, str | None]]:
+        async def read(page: Page) -> Any:
+            return await page.get_by_role("heading", name="Состав семьи", exact=True).evaluate(
+                BEST_ROSTER_DOM, BEST_PLAYERS_LIMIT, timeout=12_000,
+            )
+
+        return _best_players_from_page(await self._read_document(BEST_PATH, read))
+
     async def capture(self, capture_id: str) -> dict[str, Any]:
         capture_id = str(UUID(capture_id))
 
@@ -157,6 +185,38 @@ class VzpSite:
             return await page.locator("main h1").first.evaluate(CAPTURE_DOM, timeout=12_000)
 
         return _capture_from_page(capture_id, await self._read_document(f"/vzp/{capture_id}", read))
+
+
+def _best_players_from_page(snapshot: Any) -> list[dict[str, str | None]]:
+    if (not isinstance(snapshot, dict) or not isinstance(columns := snapshot.get("columns"), list)
+            or not isinstance(rows := snapshot.get("rows"), list)):
+        raise VzpSiteError("не загрузилась таблица вкладки «Лучшие»")
+    if not rows:
+        raise VzpSiteError("во вкладке «Лучшие» пока нет игроков")
+    fields = {"игрок": "name", "точки": "points", "убийства": "kills", "смерти": "deaths",
+              "k/d": "kd", "урон": "damage", "винрейт": "winrate", "последняя точка": "last_point"}
+    headers = {" ".join(text.replace("▼", "").replace("▲", "").split()).casefold(): index
+               for index, text in enumerate(columns) if isinstance(text, str)}
+    if not fields.keys() <= headers.keys():
+        raise VzpSiteError("на сайте изменились столбцы таблицы лучших игроков")
+
+    players: list[dict[str, str | None]] = []
+    for row in rows[:BEST_PLAYERS_LIMIT]:
+        cells = row.get("cells") if isinstance(row, dict) else None
+        if not isinstance(cells, list) or len(cells) != len(columns) or not all(isinstance(cell, str) for cell in cells):
+            raise VzpSiteError("не удалось прочитать строку рейтинга игроков")
+        names = cells[headers["игрок"]].strip().splitlines()
+        if not names:
+            raise VzpSiteError("в строке рейтинга нет имени игрока")
+        player: dict[str, str | None] = {field: cells[headers[label]].strip() or "—"
+                                          for label, field in fields.items()}
+        player["name"] = _name(names[-1])  # Первая строка ячейки — инициалы аватара.
+        href = row.get("href")
+        player["profile_url"] = (
+            SITE_URL + href if isinstance(href, str) and re.fullmatch(r"/players/[0-9]+/[0-9]+", href) else None
+        )
+        players.append(player)
+    return players
 
 
 def _history_from_page(snapshot: Any) -> list[dict[str, Any]]:
@@ -215,6 +275,29 @@ def _players_from_table(table: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
+def _players_by_side(tables: list[dict[str, Any]], attacker: str, defender: str, *,
+                     single_side: str) -> dict[str, list[dict[str, str]]]:
+    sides = ("attacker", "defender")
+    by_name = {_name(attacker).casefold(): "attacker", _name(defender).casefold(): "defender"}
+    rosters: dict[str, list[dict[str, str]]] = {}
+    unlabelled = []
+    for table in tables:
+        players = _players_from_table(table)
+        side = table.get("side")
+        if side not in sides:
+            side = by_name.get(_name(table.get("team")).casefold())
+        if side is None:
+            unlabelled.append(players)
+        else:
+            rosters[side] = players
+
+    remaining = [side for side in sides if side not in rosters]
+    if len(remaining) == 2 and len(unlabelled) == 1:
+        remaining = [single_side]
+    rosters.update(zip(remaining, unlabelled))
+    return rosters
+
+
 def _capture_from_page(capture_id: str, snapshot: dict[str, Any]) -> dict[str, Any]:
     lines = [line.strip() for line in snapshot["text"].splitlines() if line.strip()]
     # Не принимаем имена из таблиц или ленты убийств за заголовки итоговой карточки.
@@ -235,10 +318,17 @@ def _capture_from_page(capture_id: str, snapshot: dict[str, Any]) -> dict[str, A
         raise VzpSiteError("в карточке не найдено время капта")
     attacker, attack_stats = _team_from_lines(summary, "атака")
     defender, defense_stats = _team_from_lines(summary, "защита")
-    tables = snapshot["tables"]
-    if tables and len(tables) != 2:
-        raise VzpSiteError("на сайте не загрузились таблицы обеих команд")
-    attackers, defenders = map(_players_from_table, tables) if tables else ([], [])
+    winner_side = "attacker" if attack_won else "defender"
+    family_side = next((side for side, team in (("attacker", attacker), ("defender", defender))
+                        if _name(team).casefold() == FAMILY_NAME.casefold()), None)
+    # При AFK единственный состав без подписи принадлежит пришедшей стороне.
+    single_side = winner_side if labels & {"afk", "афк"} else (family_side or winner_side)
+    rosters = _players_by_side(snapshot.get("tables") or [], attacker, defender, single_side=single_side)
+    attackers, defenders = rosters.get("attacker", []), rosters.get("defender", [])
+    if family_side is None:
+        opponent_afk = not attackers or not defenders
+    else:
+        opponent_afk = not rosters.get("defender" if family_side == "attacker" else "attacker")
     return {
         "eventId": capture_id, "pointName": snapshot["title"], "isAttackerWin": attack_won,
         "attackerName": attacker, "defenderName": defender, "winnerName": attacker if attack_won else defender,
@@ -246,7 +336,7 @@ def _capture_from_page(capture_id: str, snapshot: dict[str, Any]) -> dict[str, A
         "format": next((line for line in summary if line.startswith("Формат:")), None),
         "duration": next((line for line in summary if line.startswith("Длительность:")), None),
         "attackerStats": attack_stats, "defenderStats": defense_stats,
-        "attackers": attackers, "defenders": defenders,
+        "attackers": attackers, "defenders": defenders, "opponentAfk": opponent_afk,
     }
 
 
@@ -259,6 +349,30 @@ def _site_date(value: str) -> str:
 
 def _name(value: str | None) -> str:
     return (" ".join(value.split()) if isinstance(value, str) else "") or "—"
+
+
+def best_players_post(players: list[dict[str, str | None]]) -> discord.Embed:
+    top = players[:BEST_PLAYERS_LIMIT]
+    embed = discord.Embed(
+        title=f"🏆 Топ-{len(top)} игроков {FAMILY_NAME}",
+        description="В порядке рейтинга на вкладке «Лучшие».",
+        url=f"{SITE_URL}{BEST_PATH}", color=discord.Color.gold(),
+        timestamp=dt.datetime.now(dt.timezone.utc),
+    )
+    escape = discord.utils.escape_markdown
+    for rank, player in enumerate(top, 1):
+        metrics = {key: escape(_name(player.get(key))[:80], ignore_links=False)
+                   for key in ("points", "kills", "deaths", "kd", "damage", "winrate", "last_point")}
+        value = (
+            f"Точки: **{metrics['points']}** · Убийства: **{metrics['kills']}** · Смерти: **{metrics['deaths']}**\n"
+            f"K/D: **{metrics['kd']}** · Урон: **{metrics['damage']}** · Винрейт: **{metrics['winrate']}**\n"
+            f"Последняя точка: {metrics['last_point']}"
+        )
+        if profile := player.get("profile_url"):
+            value += f" · [Профиль]({profile})"
+        name = escape(_name(player.get("name"))[:100], ignore_links=False)
+        embed.add_field(name=f"{rank}. {name}", value=value, inline=False)
+    return embed
 
 
 def _table(players: list[dict[str, Any]], *, current_site: bool = False) -> str:
@@ -294,6 +408,8 @@ def capture_post(event: dict[str, Any]) -> tuple[discord.Embed, discord.File | N
 
     def summary(format_name: Callable[[str], str]) -> str:
         parts = [result, f"Атака: {format_name(attacker)}", f"Защита: {format_name(defender)}"]
+        if event.get("opponentAfk"):
+            parts.append("Команда соперников — АФК")
         if mode:
             parts.append(mode)
         parts.extend((f"Победитель: {format_name(winner)}", dates))
@@ -458,6 +574,17 @@ async def _send_capture(channel: discord.abc.Messageable, event: dict[str, Any],
     else:
         kwargs["nonce"] = UUID(event["eventId"]).hex[:24]
     return await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+
+
+async def send_best_players(client: discord.Client, channel_id: int, *, guild_id: int | None = None,
+                            session: VzpSiteSession | None = None, nonce: str | None = None) -> discord.Message:
+    channel = await _stats_channel(client, channel_id)
+    if guild_id is not None and getattr(getattr(channel, "guild", None), "id", None) != guild_id:
+        raise VzpSiteError("команда доступна только на сервере канала статистики ВЗП")
+    async with (session.use() if session is not None else _open_site()) as site:
+        players = await site.best_players()
+    kwargs = {"nonce": nonce} if nonce is not None else {}
+    return await channel.send(embed=best_players_post(players), allowed_mentions=discord.AllowedMentions.none(), **kwargs)
 
 
 async def send_latest_capture_test(client: discord.Client, channel_id: int, *, guild_id: int | None,

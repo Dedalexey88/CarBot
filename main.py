@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
+from discord.ext import tasks
 from discord.ui import Button, Modal, Select, TextInput, View
 
 from vzp_recruitment import DEFAULT_VOICE_CHANNEL_ID, StartView as VzpStartView, VzpRecruitment
@@ -127,6 +128,7 @@ DROP_CHANNEL_ID = env_int("DROP_CHANNEL_ID", 1544246587918782504)
 VZH_CHANNEL_ID = env_int("VZH_CHANNEL_ID", 1544246587918782504)
 
 VZP_CHANNEL_ID = env_int("VZP_CHANNEL_ID", 1538899458157318165)
+VZP_MAPS_CATEGORY_ID = 1523340894949081238
 VZP_MANAGER_ROLE_IDS = env_role_ids("VZP_MANAGER_ROLE_IDS")
 VZP_VOICE_CHANNEL_ID = env_int("VZP_VOICE_CHANNEL_ID", DEFAULT_VOICE_CHANNEL_ID)
 VZP_STATS_CHANNEL_ID = env_int("VZP_STATS_CHANNEL_ID", 1563215036233682975)
@@ -1493,6 +1495,49 @@ def start_vzp_stats() -> None:
     )
 
 
+async def _send_vzp_best_report(*, guild_id: int | None = None, nonce: str | None = None) -> discord.Message:
+    from vzp_stats import bot_site_session, send_best_players
+
+    return await send_best_players(
+        client, VZP_STATS_CHANNEL_ID, guild_id=guild_id, session=bot_site_session, nonce=nonce,
+    )
+
+
+VZP_BEST_HOURS = (14, 23)
+
+
+def _vzp_best_slot(moment: dt.datetime) -> dt.datetime:
+    hour = next((hour for hour in reversed(VZP_BEST_HOURS) if hour <= moment.hour), None)
+    if hour is None:
+        moment -= dt.timedelta(days=1)
+        hour = VZP_BEST_HOURS[-1]
+    return moment.replace(hour=hour, minute=0, second=0, microsecond=0)
+
+
+@tasks.loop(time=[dt.time(hour, tzinfo=MOSCOW_TZ) for hour in VZP_BEST_HOURS])
+async def vzp_best_loop() -> None:
+    if not VZP_STATS_CHANNEL_ID:
+        return
+    nonce = f"vzp-best-{_vzp_best_slot(now_msk()):%Y%m%d%H%M}"
+    await client.wait_until_ready()
+    for attempt in (1, 2):
+        try:
+            await _send_vzp_best_report(nonce=nonce)
+        except Exception as exc:
+            log(f"⚠️ Топ-6 ВЗП, попытка {attempt}/2: {type(exc).__name__}: {exc}")
+            if attempt == 1:
+                await asyncio.sleep(60)
+        else:
+            log(f"✅ Топ-6 ВЗП отправлен в канал {VZP_STATS_CHANNEL_ID}.")
+            return
+
+
+def start_vzp_best() -> None:
+    if VZP_STATS_CHANNEL_ID and not vzp_best_loop.is_running():
+        vzp_best_loop.start()
+        log(f"✅ ВЗП: топ-6 в 14:00 и 23:00 МСК → канал {VZP_STATS_CHANNEL_ID}.")
+
+
 def start_vzp_panel_watch() -> None:
     global vzp_panel_task
     if not VZP_CHANNEL_ID or (vzp_panel_task is not None and not vzp_panel_task.done()):
@@ -1543,6 +1588,7 @@ async def on_ready() -> None:
     log(f"✅ Бот {client.user} готов к работе!")
     start_vzp_panel_watch()
     start_vzp_stats()
+    start_vzp_best()
 
     if checker_started:
         log("🔄 Переподключение — фоновые задачи уже запущены.")
@@ -1668,8 +1714,56 @@ async def vzp_stat_test_command(interaction: discord.Interaction) -> None:
     await respond(interaction, f"✅ [Тестовое сообщение]({message.jump_url}) отправлено в <#{VZP_STATS_CHANNEL_ID}>.")
 
 
+vzp_best_lock = asyncio.Lock()
+
+
+@command(name="vzp_best", description="Отправить статистику топ-6 игроков семьи ВЗП")
+@app_commands.guild_only()
+async def vzp_best_command(interaction: discord.Interaction) -> None:
+    if not VZP_STATS_CHANNEL_ID:
+        await respond(interaction, "❌ Канал статистики ВЗП отключён.")
+        return
+    if interaction.guild_id is None:
+        await respond(interaction, "❌ Команда доступна только на сервере канала статистики ВЗП.")
+        return
+    if vzp_best_lock.locked():
+        await respond(interaction, "⏳ Уже загружаю топ-6 ВЗП. Попробуйте чуть позже.")
+        return
+
+    async with vzp_best_lock:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            message = await _send_vzp_best_report(guild_id=interaction.guild_id)
+        except (discord.Forbidden, discord.NotFound) as exc:
+            log(f"⚠️ Топ-6 ВЗП: нет доступа к каналу {VZP_STATS_CHANNEL_ID}: {exc}")
+            await respond(interaction, f"❌ Проверьте, что бот может отправлять карточки в <#{VZP_STATS_CHANNEL_ID}>.")
+            return
+        except Exception as exc:
+            log(f"⚠️ Топ-6 ВЗП: {type(exc).__name__}: {exc}")
+            await respond(interaction, "❌ Не удалось загрузить или отправить топ-6 ВЗП. Попробуйте позже.")
+            return
+    await respond(interaction, f"✅ [Топ-6 игроков]({message.jump_url}) отправлен в <#{VZP_STATS_CHANNEL_ID}>.")
+
+
+def is_vzp_maps_channel(interaction: discord.Interaction) -> bool:
+    if interaction.guild_id is None:
+        return False
+    channel = interaction.channel
+    if interaction.channel_id == VZP_MAPS_CATEGORY_ID:
+        return True
+    if isinstance(channel, discord.Thread):
+        if channel.parent_id == VZP_MAPS_CATEGORY_ID:
+            return True
+        channel = channel.parent
+    return getattr(channel, "category_id", None) == VZP_MAPS_CATEGORY_ID
+
+
 @command(name="vzp_maps", description="Показать все карты VZP")
+@app_commands.guild_only()
 async def vzp_maps_command(interaction: discord.Interaction) -> None:
+    if not is_vzp_maps_channel(interaction):
+        await respond(interaction, f"❌ Используйте `/vzp_maps` в канале категории <#{VZP_MAPS_CATEGORY_ID}>.")
+        return
     maps = get_vzp_maps()
     if not maps:
         await respond(interaction, "❌ **Карты не найдены!**\nУбедитесь, что папка `vzp_maps` существует.")
@@ -1681,7 +1775,9 @@ async def vzp_maps_command(interaction: discord.Interaction) -> None:
     )
     embed.add_field(name="📋 Список карт:", value=clip_lines([f"• {item['name']}" for item in maps]), inline=False)
     embed.set_footer(text="Нажмите на кнопку ниже, чтобы посмотреть карту")
-    await interaction.response.send_message(embed=embed, view=VzpMapsView(maps))
+    await interaction.response.send_message(
+        embed=embed, view=VzpMapsView(maps), ephemeral=interaction.channel_id in COLLECTION_CHANNELS,
+    )
 
 
 def notify_toggle_command(name: str, description: str, data: dict[str, Any], *, enable: bool,
