@@ -1,0 +1,17 @@
+# Allow only runtime sources and assets; never send .env or local state to the builder.
+**
+!requirements.txt
+!main.py
+!vzp_stats.py
+!vzp_recruitment.py
+!cars_data.json
+!foto/
+!foto/**
+!graffiti/
+!graffiti/**
+!vzp_maps/
+!vzp_maps/**
+**/.env*
+**/__pycache__/
+**/*.exe
+**/scoped_dir*/
