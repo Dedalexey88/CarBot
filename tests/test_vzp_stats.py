@@ -4,6 +4,7 @@ import json
 import re
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
@@ -22,14 +23,22 @@ AFK_LABEL = "Команда соперников — АФК"
 ROSTER_PLAYERS = {CLAN: "Soprano_Player", RIVAL: "Rival_Player"}
 MVP_LABEL = "СЦИ (Самый ценный игрок)"
 MVP_FIELD = f"🟠 {MVP_LABEL}"
+MVP_NAME_COLOR = "\x1b[1;37;41m"
+TEAM_LEADER_NAME_COLOR = "\x1b[1;37;45m"
+ANSI_RESET = "\x1b[0m"
+
+
+def strip_ansi(text):
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 def plain_table_text(text):
-    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", text).split())
+    return " ".join(strip_ansi(text).split())
 
 
-def amber_names(text):
-    return [span.strip() for span in re.findall(r"\x1b\[33m([^\x1b]*)\x1b\[0m", text)]
+def colored_names(text, color):
+    names = re.findall(re.escape(color) + r"([^\x1b]*)" + re.escape(ANSI_RESET), text)
+    return [name.strip() for name in names]
 
 
 def fake_message():
@@ -153,7 +162,8 @@ class VzpPageTests(unittest.TestCase):
         plain = plain_table_text(embed.description)
         self.assertIn("ИГРОК K D DMG HIT% HS%", plain)
         self.assertIn("Боец 2 2 0 294 19% 7.9%", plain)
-        self.assertEqual(amber_names(embed.description), ["Боец 2"])
+        self.assertEqual(colored_names(embed.description, MVP_NAME_COLOR), ["Боец 2"])
+        self.assertEqual(colored_names(embed.description, TEAM_LEADER_NAME_COLOR), ["Боец 1"])
         self.assertNotIn("SHOTS", embed.description)
 
         snapshot["text"] = snapshot["text"].replace("ПОБЕДА ЗАЩИТЫ", "В ПРОЦЕССЕ")
@@ -355,7 +365,7 @@ class CaptureMvpTests(unittest.TestCase):
 
 
 class CapturePostTests(unittest.TestCase):
-    def test_card_matches_the_website_and_highlights_only_the_mvp_name(self):
+    def test_card_matches_the_website_and_highlights_mvp_and_opposite_leader(self):
         embed, attachment = stats.capture_post(detail(str(uuid4())))
         self.assertIsNone(attachment)
         self.assertEqual(embed.title, "Стройка Alta")
@@ -369,13 +379,54 @@ class CapturePostTests(unittest.TestCase):
         self.assertIn("**Decepticons**\nKills: 0\nDamage: 260\nHS: 3", embed.description)
         self.assertIn("**Clan Soprano**\nWINNER\nKills: 4\nDamage: 728\nHS: 11", embed.description)
         self.assertIn("```ansi\n", embed.description)
-        self.assertEqual(amber_names(embed.description), ["Lesha_Krug"])
-        self.assertEqual(embed.description.count("\x1b"), 2)
+        self.assertEqual(colored_names(embed.description, MVP_NAME_COLOR), ["Lesha_Krug"])
+        self.assertEqual(colored_names(embed.description, TEAM_LEADER_NAME_COLOR), ["Timur_Decepticonez"])
+        self.assertEqual(embed.description.count("\x1b"), 4)
         plain = plain_table_text(embed.description)
         self.assertIn("ИГРОК K SHOTS DMG HIT% HS%", plain)
         self.assertIn("Timur_Decepticonez 0 63 97 22.2% 3.2%", plain)
         self.assertIn("Grisha_Decepticonov 0 0 0 0% 0%", plain)
         self.assertIn("Lesha_Krug 2 152 313 27% 6.6%", plain)
+
+    def test_both_rosters_sort_damage_then_kills_then_site_order_without_editing_event(self):
+        event = detail(str(uuid4()))
+        unsorted = [
+            ("Unknown", "99", "—"), ("First_Tie", "9", "1,234"), ("Small", "99", "90"),
+            ("More_Kills", "12", "1\u00a0234"), ("Second_Tie", "9", "1 234"), ("Zero", 99, 0),
+        ]
+        event["attackers"] = [player(f"Atk_{name}", kills, 0, damage, 0, 0)
+                              for name, kills, damage in [*unsorted, ("Highest", 1, "2 005")]]
+        event["defenders"] = [player(f"Def_{name}", kills, 0, damage, 0, 0) for name, kills, damage in unsorted]
+        original = deepcopy(event)
+
+        embed, attachment = stats.capture_post(event)
+        self.assertIsNone(attachment)
+        self.assertEqual(event, original)
+        tables = re.findall(r"```(?:ansi)?\n(.*?)\n```", strip_ansi(embed.description), re.DOTALL)
+        ordered_rows = [[row.split()[0] for row in table.splitlines()[1:]] for table in tables]
+        ranks = ["More_Kills", "First_Tie", "Second_Tie", "Small", "Zero", "Unknown"]
+        self.assertEqual(ordered_rows, [
+            ["Atk_Highest", *[f"Atk_{rank}" for rank in ranks]],
+            [f"Def_{rank}" for rank in ranks],
+        ])
+        self.assertEqual(colored_names(embed.description, MVP_NAME_COLOR), ["Atk_Highest"])
+        self.assertEqual(colored_names(embed.description, TEAM_LEADER_NAME_COLOR), ["Def_More_Kills"])
+        self.assertEqual(embed.description.count("\x1b"), 4)
+
+    def test_team_leader_can_lack_kills_but_must_have_positive_known_damage(self):
+        for with_mvp in (False, True):
+            with self.subTest(with_mvp=with_mvp):
+                event = detail(str(uuid4()))
+                event["attackers"] = [player("Damage_Only", "—", 0, "1 100", 0, 0)]
+                event["defenders"] = []
+                if with_mvp:
+                    event["attackers"].append(player("Eligible_MVP", 4, 0, 130, 0, 0))
+                    event["defenders"] = [player("Zero_Damage", 0, 0, 0, 0, 0),
+                                          player("Unknown_Damage", 0, 0, "—", 0, 0)]
+                embed, attachment = stats.capture_post(event)
+                self.assertIsNone(attachment)
+                self.assertEqual(colored_names(embed.description, TEAM_LEADER_NAME_COLOR), ["Damage_Only"])
+                self.assertEqual(colored_names(embed.description, MVP_NAME_COLOR), ["Eligible_MVP"] if with_mvp else [])
 
     def test_attacking_team_can_win(self):
         event = detail(str(uuid4()))
@@ -385,9 +436,11 @@ class CapturePostTests(unittest.TestCase):
         self.assertIn("**Decepticons**\nWINNER", embed.description)
         self.assertEqual(embed.description.count("WINNER"), 1)
 
-    def test_long_tables_keep_clean_attachment_and_mvp_bottom_field(self):
+    def test_long_tables_keep_clean_sorted_attachment_and_only_mvp_field(self):
         event = detail(str(uuid4()))
+        event["attackers"].reverse()
         event["defenders"] = [player(f"Player_{i:03d}", 1, 10, 20, 30, 0) for i in range(180)]
+        event["defenders"][-1]["damage"] = "90"
         embed, attachment = stats.capture_post(event)
         self.assertIsNotNone(attachment)
         try:
@@ -396,15 +449,18 @@ class CapturePostTests(unittest.TestCase):
             attachment.close()
         self.assertLessEqual(len(embed.description), 4096)
         self.assertIn("во вложении", embed.description)
-        self.assertIn("Player_179", report)
+        self.assertLess(report.index("Timur_Decepticonez"), report.index("Grisha_Decepticonov"))
+        self.assertLess(report.index("Player_179"), report.index("Player_000"))
+        self.assertLess(report.index("Player_000"), report.index("Player_001"))
         self.assertNotIn("\x1b", report)
-        _, label, mvp_section = report.rpartition("СЦИ")
-        self.assertEqual(label, "СЦИ")
-        self.assertIn("Timur_Decepticonez", mvp_section)
+        self.assertEqual(report.count("СЦИ"), 1)
+        self.assertEqual(report.count("Player_179"), 1)
+        self.assertIn("Timur_Decepticonez", report.partition("СЦИ")[2])
         self.assertEqual(embed.color, discord.Color.orange())
-        field = embed.fields[-1]
-        self.assertEqual(field.name, MVP_FIELD)
-        self.assertEqual(amber_names(field.value), ["Timur_Decepticonez"])
+        self.assertEqual([field.name for field in embed.fields], [MVP_FIELD])
+        field = embed.fields[0]
+        self.assertEqual(colored_names(field.value, MVP_NAME_COLOR), ["Timur_Decepticonez"])
+        self.assertNotIn(TEAM_LEADER_NAME_COLOR, field.value)
         self.assertIn("Убийств: **0** · Урон: **97**", field.value)
 
 
@@ -516,7 +572,8 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
 
     def assert_mvp_reply(self, sent, *, capture_id, report, name, kills, damage):
         self.assertEqual(sent.args, (
-            f"@everyone {MVP_LABEL}\n```ansi\n\x1b[33m{name}\x1b[0m\n```\nУбийств: **{kills}** · Урон: **{damage}**",
+            f"@everyone {MVP_LABEL}\n```ansi\n{MVP_NAME_COLOR}{name}{ANSI_RESET}\n```\n"
+            f"Убийств: **{kills}** · Урон: **{damage}**",
         ))
         self.assertNotIn("embed", sent.kwargs)
         self.assertIs(sent.kwargs["reference"], report.to_reference.return_value)
@@ -712,9 +769,10 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["content"], "🧪 **Тестовая статистика ВЗП**")
             self.assertEqual(payload["embed"].url, f"{stats.SITE_URL}/vzp/{latest}")
             self.assertIn(AFK_LABEL, payload["embed"].description)
-            field = payload["embed"].fields[-1]
-            self.assertEqual(field.name, MVP_FIELD)
-            self.assertEqual(amber_names(field.value), [ROSTER_PLAYERS[CLAN]])
+            self.assertEqual([field.name for field in payload["embed"].fields], [MVP_FIELD])
+            field = payload["embed"].fields[0]
+            self.assertEqual(colored_names(field.value, MVP_NAME_COLOR), [ROSTER_PLAYERS[CLAN]])
+            self.assertNotIn(TEAM_LEADER_NAME_COLOR, field.value)
             self.assertIn("Убийств: **1** · Урон: **210**", field.value)
             self.assertEqual(payload["allowed_mentions"].to_dict(), {"parse": []})
             self.assertNotIn("nonce", payload)

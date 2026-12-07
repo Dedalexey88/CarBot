@@ -27,7 +27,9 @@ POLL_SECONDS = 60
 DRIVER_RETRY_SECONDS = 60
 PENDING_LABELS = {"идёт", "идет", "в процессе"}
 MVP_LABEL = "СЦИ (Самый ценный игрок)"
-MVP_NAME_COLOR = "\x1b[33m"  # Янтарный цвет в ограниченной ANSI-палитре Discord.
+# Discord ANSI: жирный белый текст на оранжевом или фиолетовом фоне.
+MVP_NAME_COLOR = "\x1b[1;37;41m"
+TEAM_LEADER_NAME_COLOR = "\x1b[1;37;45m"
 ANSI_RESET = "\x1b[0m"
 
 # Сайт больше не отдаёт старый JSON API. Используем публичные ссылки и таблицы,
@@ -398,31 +400,37 @@ def _metric_count(value: Any) -> int | None:
     return None
 
 
+def _damage_rank(player: dict[str, Any]) -> tuple[int, int]:
+    damage, kills = _metric_count(player.get("damage")), _metric_count(player.get("kills"))
+    # Неизвестное значение должно идти после любого известного, включая ноль.
+    return (damage if damage is not None else -1, kills if kills is not None else -1)
+
+
 def _capture_mvp(event: dict[str, Any]) -> _CaptureMvp | None:
     winner = None
     for side in ("attackers", "defenders"):
         for player in event.get(side, []):
-            kills, damage = _metric_count(player.get("kills")), _metric_count(player.get("damage"))
-            if kills is None or damage is None or not (kills or damage) or _name(player.get("charName")) == "—":
+            damage, kills = _damage_rank(player)
+            if damage < 0 or kills < 0 or not (kills or damage) or _name(player.get("charName")) == "—":
                 continue
             if winner is None or (damage, kills) > (winner.damage, winner.kills):
                 winner = _CaptureMvp(player, kills, damage)
     return winner
 
 
-def _color_mvp_name(name: str) -> str:
-    return f"{MVP_NAME_COLOR}{name}{ANSI_RESET}"
+def _color_player_name(name: str, color: str) -> str:
+    return f"{color}{name}{ANSI_RESET}"
 
 
 def _mvp_section(mvp: _CaptureMvp) -> str:
     name = _name(mvp.player.get("charName")).replace("`", "′").replace("\x1b", "")[:128]
     name = discord.utils.escape_mentions(name)
     damage = f"{mvp.damage:,}".replace(",", " ")
-    return f"```ansi\n{_color_mvp_name(name)}\n```\nУбийств: **{mvp.kills}** · Урон: **{damage}**"
+    return f"```ansi\n{_color_player_name(name, MVP_NAME_COLOR)}\n```\nУбийств: **{mvp.kills}** · Урон: **{damage}**"
 
 
 def _table(players: list[dict[str, Any]], *, current_site: bool = False,
-           highlight: dict[str, Any] | None = None) -> str:
+           highlight: dict[str, Any] | None = None, team_leader: dict[str, Any] | None = None) -> str:
     third_column, third_field = ("D", "deaths") if current_site else ("SHOTS", "shots")
     rows = [["ИГРОК", "K", third_column, "DMG", "HIT%", "HS%"]]
 
@@ -438,7 +446,11 @@ def _table(players: list[dict[str, Any]], *, current_site: bool = False,
     widths = [max(map(len, column)) for column in zip(*rows)]
     lines = []
     for index, row in enumerate(rows):
-        name = _color_mvp_name(row[0]) if index and players[index - 1] is highlight else row[0]
+        name = row[0]
+        if index and players[index - 1] is highlight:
+            name = _color_player_name(name, MVP_NAME_COLOR)
+        elif index and players[index - 1] is team_leader:
+            name = _color_player_name(name, TEAM_LEADER_NAME_COLOR)
         padded_name = name + " " * (widths[0] - len(row[0]))
         lines.append("  ".join([padded_name, *(cell.rjust(width) for cell, width in zip(row[1:], widths[1:]))]))
     return "\n".join(lines)
@@ -480,10 +492,19 @@ def capture_post(event: dict[str, Any], *, show_mvp: bool = False) -> tuple[disc
         else:
             totals += f"\nHS: {stats['headshots']}"
         badge = "\nWINNER" if won else ""
+        players = sorted(players, key=_damage_rank, reverse=True)
         table = _table(players, current_site=from_page) if players else "Состав не опубликован на сайте."
+        team_leader = next(
+            (player for player in players if (_metric_count(player.get("damage")) or 0) > 0
+             and _name(player.get("charName")) != "—"),
+            None,
+        )
         highlight = mvp.player if mvp and any(player is mvp.player for player in players) else None
-        language = "ansi" if highlight is not None else ""
-        code = _table(players, current_site=from_page, highlight=highlight) if highlight is not None else table
+        if highlight is not None or team_leader is not None:
+            code = _table(players, current_site=from_page, highlight=highlight, team_leader=team_leader)
+            language = "ansi"
+        else:
+            code, language = table, ""
         code = code.replace("`", "′")
         description.append(f"**{escape(name)}**{badge}\n{totals}\n```{language}\n{code}\n```")
         report.append(f"{name}{badge}\n{totals}\n{table}")
