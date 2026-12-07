@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import unicodedata
 import uuid
@@ -17,13 +18,17 @@ from discord.ui import Button, View
 
 ROLE_NAMES = {"high vzp", "dep.high vzp"}
 START_BUTTON_ID = "carbot:vzp:start"
+VOICE_BUTTON_ID = "carbot:vzp:voice:last"
+DEFAULT_VOICE_CHANNEL_ID = 1578832208653848596
 ANNOUNCEMENT_TITLE = "Объявлен сбор реакций на ВЗП"
+ANNOUNCEMENT_TEXT = f"@everyone {ANNOUNCEMENT_TITLE}!"
 RESULT_TITLE = "📋 Список участников в теру"
 REJECTION_TEXT = "сорян бро вас не взяли в теру"
 COOLDOWN_SECONDS = 5 * 60
-MAX_MEMBERS = 25
+MAX_MEMBERS = 20
 REVIEW_PAGE_SIZE = 4  # Четыре строки игроков и пятая для управления списком.
 NO_MENTIONS = discord.AllowedMentions.none()
+ANNOUNCEMENT_MENTIONS = discord.AllowedMentions(everyone=True, users=False, roles=False, replied_user=False)
 
 
 def normalize_role_name(name: str) -> str:
@@ -47,9 +52,18 @@ def has_button(message: discord.Message, custom_id: str) -> bool:
 
 def is_result(message: discord.Message) -> bool:
     # Поддержка итогов старой команды /vzpgo при обновлении бота.
-    return not message.components and any(embed.title in {
-        RESULT_TITLE, "⚔️ Сбор на ВЗП успешно завершён!", "🛡️ Сбор на ВЗП успешно завершён!",
+    return not message.components and any((embed.title or "").replace("ё", "е") in {
+        RESULT_TITLE, "⚔️ Сбор на ВЗП успешно завершен!", "🛡️ Сбор на ВЗП успешно завершен!",
     } for embed in message.embeds)
+
+
+def published_member_ids(message: discord.Message) -> tuple[int, ...]:
+    for embed in message.embeds:
+        if embed.title == RESULT_TITLE:
+            ids = re.findall(r"(?m)^• <@!?([0-9]{1,20})>$", embed.description or "")
+            # Лимит записи не применяется к уже опубликованным составам.
+            return tuple(dict.fromkeys(map(int, ids)))
+    return ()
 
 
 async def tell(interaction: discord.Interaction, text: str) -> None:
@@ -74,6 +88,9 @@ class Session:
 
     def button_id(self, action: str) -> str:
         return f"carbot:vzp:{self.token}:{action}"
+
+    def approved_ids(self) -> tuple[int, ...]:
+        return tuple(uid for uid, item in self.members.items() if item.approved)
 
 
 def member_lines(ids: Iterable[int]) -> str:
@@ -114,6 +131,8 @@ class StartView(RecruitmentView):
         super().__init__(recruitment, timeout=None)
         self.add_button(partial(recruitment.start, from_panel=True), label="Начать сбор реакций",
                         style=discord.ButtonStyle.success, custom_id=START_BUTTON_ID)
+        self.add_button(partial(recruitment.move_to_voice, None), label="В Войс",
+                        style=discord.ButtonStyle.secondary, custom_id=VOICE_BUTTON_ID)
 
 
 class SignupView(RecruitmentView):
@@ -152,15 +171,19 @@ class ReviewView(RecruitmentView):
                             label=label, row=4, disabled=disabled)
         self.add_button(partial(recruitment.publish, session.token), label="Выкатить список",
                         style=discord.ButtonStyle.primary, row=4)
+        self.add_button(partial(recruitment.move_to_voice, session.token), label="В Войс",
+                        style=discord.ButtonStyle.secondary, row=4)
 
 
 class VzpRecruitment:
     def __init__(self, client: discord.Client, channel_id: int, state_file: Path,
-                 log: Callable[[str], None], *, guild_id: int = 0, manager_role_ids: frozenset[int] = frozenset()):
+                 log: Callable[[str], None], *, guild_id: int = 0, manager_role_ids: frozenset[int] = frozenset(),
+                 voice_channel_id: int = DEFAULT_VOICE_CHANNEL_ID):
         self.client = client
         self.channel_id = channel_id
         self.guild_id = guild_id
         self.manager_role_ids = manager_role_ids
+        self.voice_channel_id = voice_channel_id
         self.state_file = state_file
         self.log = log
         self.lock = asyncio.Lock()
@@ -168,6 +191,7 @@ class VzpRecruitment:
         self.channel: discord.TextChannel | None = None
         self.panel_id: int | None = None
         self.last_result_id: int | None = None
+        self.last_approved_ids: tuple[int, ...] = ()
         self.session: Session | None = None
         self.blocked_until: dict[int, float] = {}
 
@@ -222,12 +246,14 @@ class VzpRecruitment:
                 self.channel = channel
                 self._load()
                 self.panel_id = self.last_result_id = None
+                self.last_approved_ids = ()
                 bot_id = self.client.user.id
                 async for message in channel.history(limit=None):
                     if message.author.id != bot_id:
                         continue
                     if self.last_result_id is None and is_result(message):
                         self.last_result_id = message.id
+                        self.last_approved_ids = published_member_ids(message)
                     if self.panel_id is None and has_button(message, START_BUTTON_ID):
                         self.panel_id = message.id
                     if self.last_result_id is not None and (self.panel_id is not None or self.session):
@@ -260,10 +286,14 @@ class VzpRecruitment:
         live_id = self.session.message_id if self.session else self.panel_id
         return {message_id for message_id in (live_id, self.last_result_id) if message_id is not None}
 
+    def _is_archived_result(self, message: discord.Message) -> bool:
+        bot = self.client.user
+        return bot is not None and message.author.id == bot.id and is_result(message)
+
     async def _purge(self, channel: discord.TextChannel) -> None:
         keep = self._protected_ids()
         try:
-            await channel.purge(limit=None, check=lambda message: message.id not in keep,
+            await channel.purge(limit=None, check=lambda msg: msg.id not in keep and not self._is_archived_result(msg),
                                 reason="Выделенный канал сбора реакций на ВЗП")
         except discord.HTTPException as exc:
             self.log(f"⚠️ Не удалось очистить канал ВЗП {channel.id}: {exc}")
@@ -272,7 +302,7 @@ class VzpRecruitment:
         if not self.channel_id or message.channel.id != self.channel_id or not self.ready:
             return
         async with self.lock:
-            if self.ready and message.id not in self._protected_ids():
+            if self.ready and message.id not in self._protected_ids() and not self._is_archived_result(message):
                 await self._delete(message)
 
     async def _delete(self, message: discord.Message) -> None:
@@ -284,25 +314,32 @@ class VzpRecruitment:
             self.log(f"⚠️ Не удалось удалить сообщение ВЗП {message.id}: {exc}")
 
     async def _ensure_panel(self, channel: discord.TextChannel) -> None:
-        if self.panel_id is not None:
-            return
-        panel = await channel.send(
-            "**Сбор реакций на ВЗП**\nНачать сбор могут роли High VZP и Dep.High VZP.",
-            view=StartView(self), allowed_mentions=NO_MENTIONS,
-        )
-        self.panel_id = panel.id
+        payload = {
+            "content": "**Сбор реакций на ВЗП**\nНачать сбор и перенести состав могут роли High VZP и Dep.High VZP.",
+            "view": StartView(self), "allowed_mentions": NO_MENTIONS,
+        }
+        if self.panel_id is not None and (self.last_result_id is None or self.panel_id > self.last_result_id):
+            with suppress(discord.NotFound):
+                await channel.get_partial_message(self.panel_id).edit(**payload)
+                return
+        self.panel_id = (await channel.send(**payload)).id
 
-    async def _render_announcement(self, channel: discord.TextChannel, session: Session) -> None:
+    async def _render_announcement(self, channel: discord.TextChannel, session: Session, *, announce: bool = False) -> None:
         payload = {"embed": build_announcement(session), "view": SignupView(self, session),
                    "allowed_mentions": NO_MENTIONS}
         if session.message_id:
             try:
                 message = await channel.fetch_message(session.message_id)
-                await message.edit(**payload)
+                if message.content != ANNOUNCEMENT_TEXT:  # Восстановление объявления старого формата без пинга.
+                    await message.edit(content=ANNOUNCEMENT_TEXT, **payload)
+                else:
+                    await message.edit(**payload)
                 return
             except discord.NotFound:
                 pass
-        session.message_id = (await channel.send(**payload)).id
+        if announce:
+            payload["allowed_mentions"] = ANNOUNCEMENT_MENTIONS
+        session.message_id = (await channel.send(ANNOUNCEMENT_TEXT, **payload)).id
         self._save()
 
     async def _check(self, interaction: discord.Interaction, *, moderator: bool = False) -> bool:
@@ -334,7 +371,7 @@ class VzpRecruitment:
             else:
                 self.session = Session()
                 try:
-                    await self._render_announcement(channel, self.session)
+                    await self._render_announcement(channel, self.session, announce=True)
                 except discord.HTTPException as exc:
                     self.session = None
                     self.log(f"⚠️ Не удалось объявить сбор ВЗП: {exc}")
@@ -441,6 +478,60 @@ class VzpRecruitment:
         except discord.HTTPException as exc:
             self.log(f"⚠️ Не удалось отправить уведомление об отказе ВЗП: {exc}")
 
+    async def move_to_voice(self, token: str | None, interaction: discord.Interaction) -> None:
+        if not await self._check(interaction, moderator=True):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.lock:
+            if token is None:
+                current_panel = (not self.session and self.panel_id is not None
+                                 and getattr(interaction.message, "id", None) == self.panel_id)
+                approved = self.last_approved_ids if current_panel else None
+            else:
+                session = self._active(token)
+                approved = session.approved_ids() if session else None
+
+            if approved is None:
+                text = "❌ Эта кнопка устарела. Используйте панель текущего сбора или кнопку под последним списком."
+            else:
+                text = await self._move_confirmed(approved)
+        await tell(interaction, text)
+
+    async def _move_confirmed(self, approved: tuple[int, ...]) -> str:
+        if not self.voice_channel_id:
+            return "❌ Перенос в войс отключён."
+        if not approved:
+            return "ℹ️ Нет подтверждённых участников для переноса."
+
+        guild = self.channel.guild
+        destination = guild.get_channel(self.voice_channel_id)
+        if not isinstance(destination, discord.VoiceChannel) or destination.guild.id != guild.id:
+            return f"❌ Голосовой канал <#{self.voice_channel_id}> не найден на этом сервере."
+        bot_member = guild.me
+        permissions = destination.permissions_for(bot_member) if bot_member else None
+        if not (permissions and permissions.view_channel and permissions.connect and permissions.move_members):
+            return "❌ В голосовом канале боту нужны права: Просмотр канала, Подключаться и Перемещать участников."
+
+        moved = already = offline = failed = 0
+        for user_id in approved:
+            member = guild.get_member(user_id)
+            voice_state = member.voice if member else None
+            source = voice_state.channel if voice_state else None
+            if source is None:
+                offline += 1
+            elif source.id == destination.id:
+                already += 1
+            else:
+                try:
+                    await member.move_to(destination, reason="Подтверждённый сбор реакций на ВЗП")
+                except discord.HTTPException as exc:
+                    failed += 1
+                    self.log(f"⚠️ ВЗП: не удалось перенести участника {user_id} в {destination.id}: {exc}")
+                else:
+                    moved += 1
+        return (f"🎙️ <#{destination.id}>: перенесено **{moved}**, уже в канале **{already}**, "
+                f"не в голосе **{offline}**, не удалось **{failed}**.")
+
     async def publish(self, token: str, interaction: discord.Interaction) -> None:
         if not await self._check(interaction, moderator=True):
             return
@@ -451,7 +542,7 @@ class VzpRecruitment:
                 text = "Сбор уже завершён."
             else:
                 channel = self.channel
-                approved = [uid for uid, item in session.members.items() if item.approved]
+                approved = session.approved_ids()
                 embed = discord.Embed(
                     title=RESULT_TITLE, color=discord.Color.green(),
                     description=member_lines(approved) if approved else "Нет подтверждённых участников.",
@@ -469,6 +560,7 @@ class VzpRecruitment:
                     return
 
                 self.last_result_id = message.id
+                self.last_approved_ids = approved
                 self.session = None
                 self._save()
                 text = "✅ Список участников в теру опубликован."

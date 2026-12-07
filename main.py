@@ -31,7 +31,7 @@ import discord
 from discord import app_commands
 from discord.ui import Button, Modal, Select, TextInput, View
 
-from vzp_recruitment import StartView as VzpStartView, VzpRecruitment
+from vzp_recruitment import DEFAULT_VOICE_CHANNEL_ID, StartView as VzpStartView, VzpRecruitment
 
 # ---------------------------------------------------------------------------
 # Консоль и пути
@@ -128,6 +128,7 @@ VZH_CHANNEL_ID = env_int("VZH_CHANNEL_ID", 1544246587918782504)
 
 VZP_CHANNEL_ID = env_int("VZP_CHANNEL_ID", 1538899458157318165)
 VZP_MANAGER_ROLE_IDS = env_role_ids("VZP_MANAGER_ROLE_IDS")
+VZP_VOICE_CHANNEL_ID = env_int("VZP_VOICE_CHANNEL_ID", DEFAULT_VOICE_CHANNEL_ID)
 VZP_STATS_CHANNEL_ID = env_int("VZP_STATS_CHANNEL_ID", 1563215036233682975)
 COLLECTION_CHANNELS = (VZP_CHANNEL_ID, CONTRACT_CHANNEL_ID)
 for collection_id in COLLECTION_CHANNELS:
@@ -434,6 +435,7 @@ class CarStore:
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
+intents.voice_states = True
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
 
@@ -1246,7 +1248,7 @@ async def contract_message_handler(message: discord.Message) -> None:
 
 vzp_recruitment = VzpRecruitment(
     client, VZP_CHANNEL_ID, BASE_DIR / "vzp_recruitment_state.json", log,
-    guild_id=GUILD_ID, manager_role_ids=VZP_MANAGER_ROLE_IDS,
+    guild_id=GUILD_ID, manager_role_ids=VZP_MANAGER_ROLE_IDS, voice_channel_id=VZP_VOICE_CHANNEL_ID,
 )
 
 

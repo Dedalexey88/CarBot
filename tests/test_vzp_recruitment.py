@@ -1,4 +1,4 @@
-"""Кнопки сборов ВЗП и очистка выделенного канала без Discord-соединения."""
+"""Кнопки, история сборов и перенос в голос без Discord-соединения."""
 import asyncio
 import tempfile
 import unittest
@@ -9,6 +9,11 @@ from unittest import mock
 import discord
 
 import vzp_recruitment as vzp
+
+
+ANNOUNCEMENT_CONTENT = "@everyone Объявлен сбор реакций на ВЗП!"
+DEFAULT_VOICE_CHANNEL_ID = 1578832208653848596
+MOVE_REASON = "Подтверждённый сбор реакций на ВЗП"
 
 
 def http_error(exception, status):
@@ -25,6 +30,7 @@ class FakeMessage:
         self.content = content
         self.embed = embed
         self.view = view
+        self.edits = []
 
     @property
     def components(self):
@@ -35,6 +41,7 @@ class FakeMessage:
         return [self.embed] if self.embed else []
 
     async def edit(self, **kwargs):
+        self.edits.append(kwargs)
         for name in {"content", "embed", "view"} & kwargs.keys():
             setattr(self, name, kwargs[name])
         return self
@@ -46,9 +53,13 @@ class FakeMessage:
 class FakeChannel(discord.TextChannel):
     def __init__(self, channel_id):
         self.id = channel_id
-        self.guild = SimpleNamespace(id=987, me=SimpleNamespace(id=1), get_member=mock.Mock(return_value=None))
+        self.guild = SimpleNamespace(
+            id=987, me=SimpleNamespace(id=1),
+            get_channel=mock.Mock(return_value=None), get_member=mock.Mock(return_value=None),
+        )
         self.permissions = discord.Permissions(view_channel=True, read_message_history=True, manage_messages=True)
         self.posts = []
+        self.sends = []
         self.purges = 0
 
     def permissions_for(self, member):
@@ -64,6 +75,7 @@ class FakeChannel(discord.TextChannel):
         return message
 
     async def send(self, content=None, **kwargs):
+        self.sends.append({"content": content, **kwargs})
         return self.post(content=content, **kwargs)
 
     async def fetch_message(self, message_id):
@@ -99,6 +111,13 @@ def fake_role(role_id, name, *, default=False):
     return SimpleNamespace(id=role_id, name=name, is_default=lambda: default)
 
 
+def voice_member(user_id, name, channel):
+    member = user(user_id, name)
+    member.voice = SimpleNamespace(channel=channel) if channel is not None else None
+    member.move_to = mock.AsyncMock()
+    return member
+
+
 def interaction(member, channel_id, message=None):
     response = mock.Mock()
     response.is_done.return_value = False
@@ -113,7 +132,10 @@ def interaction(member, channel_id, message=None):
 
 
 def button(view, label):
-    return next(item for item in view.children if item.label == label)
+    for item in view.children:
+        if item.label == label:
+            return item
+    raise AssertionError(f"В {type(view).__name__} нет кнопки {label!r}")
 
 
 class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
@@ -132,8 +154,51 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         self.player = user(44, "Игрок")
         self.recruitment = self.new_recruitment()
 
-    def new_recruitment(self, *, guild_id=987):
-        return vzp.VzpRecruitment(self.client, self.channel.id, self.state_file, self.log, guild_id=guild_id)
+    def new_recruitment(self, *, guild_id=987, **kwargs):
+        return vzp.VzpRecruitment(self.client, self.channel.id, self.state_file, self.log, guild_id=guild_id, **kwargs)
+
+    def post_result(self, *member_ids, author_id=1):
+        description = "\n".join(f"• <@{uid}>" for uid in member_ids)
+        return self.channel.post(author_id, embed=discord.Embed(title=vzp.RESULT_TITLE, description=description))
+
+    def voice_channel(self, channel_id=DEFAULT_VOICE_CHANNEL_ID, **overrides):
+        permissions = dict(view_channel=True, connect=True, move_members=True)
+        permissions.update(overrides)
+        channel = mock.Mock(spec=discord.VoiceChannel, id=channel_id, guild=self.channel.guild)
+        channel.permissions_for.return_value = discord.Permissions(**permissions)
+        return channel
+
+    def cache_members(self, *members):
+        self.channel.guild.get_member.side_effect = {member.id: member for member in members}.get
+
+    def assert_one_announcement_ping(self, before):
+        self.assertEqual(len(self.channel.sends), before + 1)
+        self.assertEqual(self.channel.sends[before]["content"], ANNOUNCEMENT_CONTENT)
+        self.assertEqual(self.channel.sends[before]["allowed_mentions"].to_dict(), {"parse": ["everyone"]})
+
+    def assert_no_mentions(self, payload):
+        self.assertEqual(payload["allowed_mentions"].to_dict(), {"parse": []})
+
+    def assert_ephemeral_notice(self, click):
+        replies = [reply.await_args for reply in (click.response.send_message, click.followup.send)
+                   if reply.await_count]
+        self.assertEqual(len(replies), 1)
+        self.assertIs(replies[0].kwargs.get("ephemeral"), True)
+
+    def assert_voice_counts(self, click, *, moved, already=0, offline=0, failed=0):
+        click.followup.send.assert_awaited_once()
+        args, kwargs = click.followup.send.await_args
+        self.assertIs(kwargs.get("ephemeral"), True)
+        for label, count in (("перенесено", moved), ("уже в канале", already),
+                             ("не в голосе", offline), ("не удалось", failed)):
+            self.assertRegex(args[0].casefold(), rf"{label}[:\s*]+{count}\b")
+
+    async def idle_panel(self, recruitment):
+        panel = await self.channel.fetch_message(recruitment.panel_id)
+        self.assertIsInstance(panel.view, vzp.StartView)
+        self.assertEqual([item.label for item in panel.view.children], ["Начать сбор реакций", "В Войс"])
+        self.assertTrue(panel.view.is_persistent())
+        return panel
 
     async def click(self, member, view, label, *, message=None):
         click = interaction(member, self.channel.id, message)
@@ -151,25 +216,34 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         opened.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         return opened.edit_original_response.await_args.kwargs["view"]
 
-    async def test_initialize_keeps_only_own_latest_result_and_panel(self):
-        old = self.channel.post(embed=discord.Embed(title="⚔️ Сбор на ВЗП успешно завершён!"))
-        result = self.channel.post(embed=discord.Embed(title=vzp.RESULT_TITLE))
-        panel = self.channel.post(view=vzp.StartView(self.recruitment))
+    async def test_initialize_preserves_all_own_results_and_places_panel_after_latest(self):
+        legacy = [self.channel.post(embed=discord.Embed(title=f"{icon} Сбор на ВЗП успешно {ending}!"))
+                  for icon in ("⚔️", "🛡️") for ending in ("завершён", "завершен")]
+        previous = self.post_result(50)
+        stale_panel = self.channel.post(view=vzp.StartView(self.recruitment))
+        result = self.post_result(51)
         forgery = self.channel.post(123, embed=discord.Embed(title=vzp.RESULT_TITLE), pinned=True)
-        duplicate = self.channel.post(view=vzp.StartView(self.recruitment))
         other_channel = FakeChannel(123)
         other = other_channel.post(456)
+
         await self.recruitment.initialize()
-        await self.recruitment.delete_extra(other)
-        self.assertEqual(self.channel.live, [result, duplicate])
-        self.assertTrue(old.deleted)
+        self.assertTrue(all(not message.deleted for message in [*legacy, previous, result]))
+        self.assertTrue(stale_panel.deleted)
         self.assertTrue(forgery.deleted)
-        self.assertTrue(panel.deleted)
+        panel = await self.idle_panel(self.recruitment)
+        self.assertGreater(panel.id, result.id)
+
+        for message in [*legacy, previous, result, other]:
+            await self.recruitment.delete_extra(message)
+        new_forgery = self.post_result(51, author_id=123)
+        await self.recruitment.delete_extra(new_forgery)
         self.assertFalse(other.deleted)
+        self.assertTrue(new_forgery.deleted)
+        self.assertEqual(self.channel.live, [*legacy, previous, result, panel])
         self.assertIsNone(self.channel.last_purge_limit)
-        self.assertTrue(duplicate.view.is_persistent())
         await self.recruitment.initialize()  # Повторный on_ready не создаёт дубликаты.
         self.assertEqual(self.channel.purges, 1)
+        self.assertEqual(self.channel.live, [*legacy, previous, result, panel])
 
     async def test_wrong_guild_or_unreadable_history_does_not_purge(self):
         old = self.channel.post(123)
@@ -190,12 +264,27 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         await self.recruitment.start(elsewhere)
         elsewhere.response.send_message.assert_awaited_once()
         self.assertIsNone(self.recruitment.session)
-        clicks = await asyncio.gather(*(self.click(moderator, panel.view, "Начать сбор реакций", message=panel)
-                                        for moderator in (self.high, self.dep)))
+        sent_before = len(self.channel.sends)
+        command = interaction(self.dep, self.channel.id)
+        panel_click, _ = await asyncio.gather(
+            self.click(self.high, panel.view, "Начать сбор реакций", message=panel),
+            self.recruitment.start(command),  # Тот же вход, который вызывает /vzpgo.
+        )
+        self.assert_one_announcement_ping(sent_before)
         self.assertEqual(len(self.channel.live), 1)
         self.assertEqual(self.channel.live[0].embed.title, vzp.ANNOUNCEMENT_TITLE)
-        self.assertEqual(sum("уже идёт" in click.followup.send.await_args.args[0] for click in clicks), 1)
+        self.assertEqual(sum("уже идёт" in click.followup.send.await_args.args[0]
+                             for click in (panel_click, command)), 1)
         self.assertTrue(self.channel.live[0].view.is_persistent())
+
+    async def test_command_entrypoint_also_sends_the_one_announcement_ping(self):
+        await self.recruitment.initialize()
+        sent_before = len(self.channel.sends)
+        await self.recruitment.start(interaction(self.dep, self.channel.id))
+        self.assert_one_announcement_ping(sent_before)
+        announcement, = self.channel.live
+        self.assertEqual(announcement.id, self.recruitment.session.message_id)
+        self.assertEqual(announcement.embed.title, vzp.ANNOUNCEMENT_TITLE)
 
     async def test_role_name_accepts_formatting_but_not_substrings(self):
         for name in ("Dep. High VZP", "Dep . High\u00a0VZP", "\u200bHigh  VZP", "𝐇𝐢𝐠𝐡 VZP"):
@@ -224,7 +313,8 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         await self.review(deputy, announcement)
 
     async def test_signup_moderation_and_publication(self):
-        previous = self.channel.post(embed=discord.Embed(title=vzp.RESULT_TITLE))
+        legacy = self.channel.post(embed=discord.Embed(title="🛡️ Сбор на ВЗП успешно завершён!"))
+        previous = self.post_result(50)
         await self.recruitment.initialize()
         announcement = await self.start()
         signup = announcement.view
@@ -242,7 +332,7 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         extra = self.channel.post(321, pinned=True)
         await self.recruitment.delete_extra(extra)
         self.assertTrue(extra.deleted)
-        self.assertEqual(self.channel.live, [previous, announcement])
+        self.assertEqual(self.channel.live, [legacy, previous, announcement])
 
         blocked = await self.click(approved, announcement.view, "Управление сбором")
         blocked.response.send_message.assert_awaited_once()
@@ -274,12 +364,16 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         publish = rejection.edit_original_response.await_args.kwargs["view"]
         await self.click(self.dep, publish, "Выкатить список")
         self.assertIsNone(self.recruitment.session)
-        self.assertTrue(previous.deleted)
-        self.assertEqual(len(self.channel.live), 2)
-        self.assertIsNone(announcement.view)
+        panel = await self.idle_panel(self.recruitment)
+        self.assertEqual(self.channel.live, [legacy, previous, announcement, panel])
+        self.assertFalse(announcement.content)
+        self.assertEqual(announcement.components, [])
+        self.assertEqual(len(announcement.embeds), 1)
+        self.assertIsInstance(announcement.embed, discord.Embed)
         self.assertEqual(announcement.embed.title, vzp.RESULT_TITLE)
         self.assertEqual(announcement.embed.description, f"• <@{approved.id}>")
-        self.assertEqual(self.channel.live[-1].view.children[0].label, "Начать сбор реакций")
+        self.assert_no_mentions(announcement.edits[-1])
+        self.assertGreater(panel.id, announcement.id)
 
         newest = await self.start()
         stale = await self.click(approved, signup, "Дать реаку")
@@ -305,21 +399,75 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.player.id, self.recruitment.blocked_until)
 
     async def test_active_collection_and_cooldown_restored(self):
+        previous = self.post_result(50)
         await self.recruitment.initialize()
+        before_start = len(self.channel.sends)
         announcement = await self.start()
+        self.assert_one_announcement_ping(before_start)
         await self.click(self.player, announcement.view, "Дать реаку")
+        self.assertTrue(announcement.edits)
+        for edit in announcement.edits:
+            self.assert_no_mentions(edit)
         session = self.recruitment.session
         session.members[self.player.id].approved = True
         self.recruitment.blocked_until[55] = vzp.time.time() + 60
         self.recruitment._save()
+
+        before_restore = len(announcement.edits)
         restored = self.new_recruitment()
         await restored.initialize()
-        self.assertEqual(self.channel.live, [announcement])
+        self.assertEqual(self.channel.live, [previous, announcement])
+        self.assert_one_announcement_ping(before_start)
+        self.assertGreater(len(announcement.edits), before_restore)
+        for edit in announcement.edits[before_restore:]:
+            self.assert_no_mentions(edit)
         self.assertEqual(restored.session, session)
         self.assertTrue(restored.session.members[self.player.id].approved)
         self.assertIn(55, restored.blocked_until)
         retry = await self.click(user(55, "Блокировка"), announcement.view, "Дать реаку")
         retry.followup.send.assert_awaited_once_with(vzp.REJECTION_TEXT, ephemeral=True)
+
+    async def test_missing_announcement_is_recreated_without_ping(self):
+        await self.recruitment.initialize()
+        before_start = len(self.channel.sends)
+        announcement = await self.start()
+        self.assert_one_announcement_ping(before_start)
+        await self.click(self.player, announcement.view, "Дать реаку")
+        await announcement.delete()
+
+        restored = self.new_recruitment()
+        await restored.initialize()
+        replacement, = self.channel.live
+        self.assertNotEqual(replacement.id, announcement.id)
+        self.assertEqual(replacement.embed.title, vzp.ANNOUNCEMENT_TITLE)
+        self.assertEqual(restored.session.message_id, replacement.id)
+        self.assertIn(self.player.id, restored.session.members)
+        self.assertEqual(len(self.channel.sends), before_start + 2)
+        self.assert_no_mentions(self.channel.sends[-1])
+
+    async def test_signup_caps_at_twenty_and_reopens_after_withdrawal(self):
+        await self.recruitment.initialize()
+        announcement = await self.start()
+        players = [user(uid, f"Игрок {uid}") for uid in range(100, 121)]
+        for player in players[:20]:
+            await self.click(player, announcement.view, "Дать реаку")
+        self.assertIn("20/20", announcement.embed.description)
+
+        extra = players[-1]
+        denied = await self.click(extra, announcement.view, "Дать реаку")
+        denied.followup.send.assert_awaited_once_with("❌ Список заполнен (20 участников).", ephemeral=True)
+        self.assertNotIn(extra.id, self.recruitment.session.members)
+
+        await self.click(players[0], announcement.view, "Отказаться")
+        await self.click(extra, announcement.view, "Дать реаку")
+        self.assertIn(extra.id, self.recruitment.session.members)
+        self.assertEqual(len(self.recruitment.session.members), 20)
+
+    async def test_old_published_roster_is_not_trimmed_to_new_signup_limit(self):
+        ids = tuple(range(100, 125))
+        self.post_result(*ids)
+        await self.recruitment.initialize()
+        self.assertEqual(self.recruitment.last_approved_ids, ids)
 
     async def test_review_pages_fit_discord_and_show_last_player(self):
         await self.recruitment.initialize()
@@ -327,17 +475,168 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         for uid in range(100, 100 + vzp.MAX_MEMBERS):
             self.recruitment.session.members[uid] = vzp.Applicant(f"Игрок {uid}")
         view = await self.review(self.high, announcement)
-        self.assertEqual(view.pages, 7)
+        self.assertEqual(view.pages, 5)
         self.assertEqual(len(view.to_components()), 5)
         self.assertTrue(all(len(row["components"]) <= 5 for row in view.to_components()))
         for _ in range(view.pages - 1):
             next_page = await self.click(self.high, view, "▶")
             view = next_page.edit_original_response.await_args.kwargs["view"]
-        self.assertIn("Игрок 124", view.children[0].label)
-        self.assertEqual(view.children[0].row, view.children[1].row)
-        self.assertEqual(view.children[1].emoji.name, "✅")
-        self.assertEqual(view.children[2].emoji.name, "❌")
+        last_row = [item for item in view.children if item.row == 3]
+        self.assertIn("Игрок 119", last_row[0].label)
+        self.assertEqual(last_row[1].emoji.name, "✅")
+        self.assertEqual(last_row[2].emoji.name, "❌")
         self.assertTrue(button(view, "▶").disabled)
+
+    async def test_active_voice_button_moves_only_current_approved_and_reports_outcomes(self):
+        destination, source = self.voice_channel(), self.voice_channel(80)
+        self.channel.guild.get_channel.return_value = destination
+        moved = voice_member(50, "Подтверждён", source)
+        pending = voice_member(51, "Ожидает", source)
+        already = voice_member(52, "Уже в канале", destination)
+        offline = voice_member(53, "Не в голосе", None)
+        disconnected = voice_member(54, "Отключился", None)
+        disconnected.voice = SimpleNamespace(channel=None)
+        failed = voice_member(55, "Не удалось перенести", source)
+        failed.move_to.side_effect = http_error(discord.Forbidden, 403)
+        historical = voice_member(56, "Из предыдущего сбора", source)
+        self.cache_members(moved, pending, already, offline, disconnected, failed, historical)
+        self.post_result(historical.id)
+        await self.recruitment.initialize()
+        announcement = await self.start()
+        session = self.recruitment.session
+        session.members.update({member.id: vzp.Applicant(member.display_name, approved=True)
+                                for member in (failed, moved, already, offline, disconnected)})
+        session.members[pending.id] = vzp.Applicant(pending.display_name)
+        session.members[57] = vzp.Applicant("Нет в кэше сервера", approved=True)
+
+        review = await self.review(self.high, announcement)
+        self.assertIsInstance(review, vzp.ReviewView)
+        move, publish = (button(review, label) for label in ("В Войс", "Выкатить список"))
+        self.assertEqual((move.row, publish.row), (4, 4))
+        self.assertEqual(abs(review.children.index(move) - review.children.index(publish)), 1)
+        self.assertFalse(move.disabled)
+
+        denied = await self.click(self.player, review, "В Войс")
+        self.assert_ephemeral_notice(denied)
+        stale = interaction(self.dep, self.channel.id)
+        await self.recruitment.move_to_voice("stale-token", stale)
+        self.assert_ephemeral_notice(stale)
+        self.channel.guild.get_channel.assert_not_called()
+
+        click = await self.click(self.dep, review, "В Войс")
+        self.channel.guild.get_channel.assert_called_once_with(DEFAULT_VOICE_CHANNEL_ID)
+        destination.permissions_for.assert_called_once_with(self.channel.guild.me)
+        self.channel.guild.get_member.assert_any_call(moved.id)
+        moved.move_to.assert_awaited_once_with(destination, reason=MOVE_REASON)
+        failed.move_to.assert_awaited_once_with(destination, reason=MOVE_REASON)
+        for member in (pending, already, offline, disconnected, historical):
+            member.move_to.assert_not_awaited()
+        self.assert_voice_counts(click, moved=1, already=1, offline=3, failed=1)
+
+    async def test_idle_voice_button_after_restart_uses_latest_own_embed_without_state(self):
+        destination, source = self.voice_channel(), self.voice_channel(80)
+        self.channel.guild.get_channel.return_value = destination
+        historical = voice_member(50, "Из предыдущего итога", source)
+        approved = voice_member(51, "Из последнего итога", source)
+        already = voice_member(52, "Уже в канале", destination)
+        offline = voice_member(53, "Не подключён", None)
+        forged = voice_member(54, "Из чужого сообщения", source)
+        self.cache_members(historical, approved, already, offline, forged)
+        older = self.post_result(historical.id)
+        latest = self.post_result(approved.id, already.id, offline.id)
+        old_view = discord.ui.View(timeout=None)
+        old_view.add_item(discord.ui.Button(label="Начать сбор реакций", custom_id=vzp.START_BUTTON_ID))
+        old_panel = self.channel.post(view=old_view)
+        self.post_result(forged.id, author_id=123)
+        self.assertFalse(self.state_file.exists())
+
+        restored = self.new_recruitment()
+        await restored.initialize()
+        self.assertIsNone(restored.session)
+        panel = await self.idle_panel(restored)
+        self.assertEqual(self.channel.live, [older, latest, panel])
+        self.assertGreater(panel.id, latest.id)
+        self.assertTrue(panel.id != old_panel.id or panel.edits)
+        for payload in [*self.channel.sends, *panel.edits]:
+            self.assert_no_mentions(payload)
+
+        denied = await self.click(self.player, panel.view, "В Войс", message=panel)
+        self.assert_ephemeral_notice(denied)
+        for wrong_message in (None, latest):
+            with self.subTest(message=wrong_message):
+                stale = await self.click(self.high, panel.view, "В Войс", message=wrong_message)
+                self.assert_ephemeral_notice(stale)
+        self.channel.guild.get_channel.assert_not_called()
+
+        same_id = FakeMessage(self.channel, panel.id, panel.author.id)
+        click = await self.click(self.high, panel.view, "В Войс", message=same_id)
+        self.channel.guild.get_channel.assert_called_once_with(DEFAULT_VOICE_CHANNEL_ID)
+        approved.move_to.assert_awaited_once_with(destination, reason=MOVE_REASON)
+        for member in (historical, already, offline, forged):
+            member.move_to.assert_not_awaited()
+        self.assert_voice_counts(click, moved=1, already=1, offline=1)
+
+    async def test_both_voice_buttons_enforce_strict_manager_role_ids(self):
+        channel_id = 1578832208653848597
+        self.recruitment = self.new_recruitment(voice_channel_id=channel_id, manager_role_ids=frozenset({500, 987}))
+        destination, source = self.voice_channel(channel_id), self.voice_channel(80)
+        self.channel.guild.get_channel.return_value = destination
+        eligible = voice_member(50, "Подтверждён", source)
+        historical = voice_member(51, "Из предыдущего итога", source)
+        self.cache_members(eligible, historical)
+        self.post_result(historical.id)
+        manager = user(46, "Командир", fake_role(500, "Переименованный штаб"))
+        wrong = user(47, "Игрок", fake_role(502, "High VZP"), fake_role(987, "@everyone", default=True))
+        await self.recruitment.initialize()
+        panel = await self.idle_panel(self.recruitment)
+
+        async def check_roles(view, message=None):
+            self.channel.guild.get_channel.reset_mock()
+            eligible.move_to.reset_mock()
+            denied = await self.click(wrong, view, "В Войс", message=message)
+            self.assert_ephemeral_notice(denied)
+            eligible.move_to.assert_not_awaited()
+            self.channel.guild.get_channel.assert_not_called()
+            allowed = await self.click(manager, view, "В Войс", message=message)
+            self.channel.guild.get_channel.assert_called_once_with(channel_id)
+            eligible.move_to.assert_awaited_once_with(destination, reason=MOVE_REASON)
+            historical.move_to.assert_not_awaited()
+            self.assert_voice_counts(allowed, moved=1)
+
+        await self.click(manager, panel.view, "Начать сбор реакций", message=panel)
+        announcement = await self.channel.fetch_message(self.recruitment.session.message_id)
+        self.recruitment.session.members[eligible.id] = vzp.Applicant(eligible.display_name, approved=True)
+        review = await self.review(manager, announcement)
+        await check_roles(review)
+
+        await self.click(manager, review, "Выкатить список")
+        self.assertIsNone(self.recruitment.session)
+        panel = await self.idle_panel(self.recruitment)
+        await check_roles(panel.view, panel)
+
+    async def test_voice_refuses_wrong_channel_or_missing_bot_permissions(self):
+        destination = self.voice_channel()
+        eligible = voice_member(50, "Подтверждён", self.voice_channel(80))
+        self.cache_members(eligible)
+        self.post_result(eligible.id)
+        await self.recruitment.initialize()
+        panel = await self.idle_panel(self.recruitment)
+
+        stage = mock.Mock(spec=discord.StageChannel, id=destination.id, guild=self.channel.guild)
+        stage.permissions_for.return_value = destination.permissions_for.return_value
+        wrong_guild = self.voice_channel()
+        wrong_guild.guild = SimpleNamespace(id=self.channel.guild.id + 1)
+        cases = [("отсутствует", None), ("не VoiceChannel", stage), ("другой сервер", wrong_guild)]
+        cases.extend((permission, self.voice_channel(**{permission: False}))
+                     for permission in ("view_channel", "connect", "move_members"))
+        for name, channel in cases:
+            with self.subTest(name=name):
+                self.channel.guild.get_channel.reset_mock()
+                self.channel.guild.get_channel.return_value = channel
+                click = await self.click(self.high, panel.view, "В Войс", message=panel)
+                self.assert_ephemeral_notice(click)
+                self.channel.guild.get_channel.assert_called_once_with(DEFAULT_VOICE_CHANNEL_ID)
+                eligible.move_to.assert_not_awaited()
 
     async def test_failed_publish_does_not_close_or_purge(self):
         previous = self.channel.post(embed=discord.Embed(title=vzp.RESULT_TITLE))
