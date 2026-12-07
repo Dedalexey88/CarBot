@@ -230,6 +230,17 @@ class ConfigTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MISSING_ID", None)
             self.assertEqual(bot.env_int("MISSING_ID", 7), 7)
+    def test_env_role_ids_accepts_numbers_separated_by_commas(self):
+        with mock.patch.dict(os.environ, {"TEST_ROLE_IDS": " 1563215036233682975, 1538899458157318165 "}):
+            self.assertEqual(bot.env_role_ids("TEST_ROLE_IDS"), {1563215036233682975, 1538899458157318165})
+        with mock.patch.dict(os.environ, {"TEST_ROLE_IDS": " "}):
+            self.assertFalse(bot.env_role_ids("TEST_ROLE_IDS"))
+
+    def test_env_role_ids_rejects_invalid_input(self):
+        for invalid in ("High VZP", "123,", "-123", "0", "123,х"):
+            with self.subTest(invalid=invalid), mock.patch.dict(os.environ, {"TEST_ROLE_IDS": invalid}):
+                with self.assertRaises(SystemExit):
+                    bot.env_role_ids("TEST_ROLE_IDS")
 
 
 if __name__ == "__main__":

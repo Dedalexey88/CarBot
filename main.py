@@ -104,6 +104,16 @@ def env_int(name: str, default: int = 0) -> int:
     return value
 
 
+def env_role_ids(name: str) -> frozenset[int]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return frozenset()
+    parts = [part.strip() for part in raw.split(",")]
+    if any(not part.isascii() or not part.isdecimal() or int(part) == 0 for part in parts):
+        raise SystemExit(f"❌ В {name} укажите числовые ID ролей через запятую.")
+    return frozenset(map(int, parts))
+
+
 GUILD_ID = env_int("GUILD_ID")
 CONTRACT_CHANNEL_ID = env_int("CONTRACT_CHANNEL_ID", 1514230445825593424)
 CAR_CHANNEL_ID = env_int("CAR_CHANNEL_ID", 1525982684281704599)
@@ -117,6 +127,7 @@ DROP_CHANNEL_ID = env_int("DROP_CHANNEL_ID", 1544246587918782504)
 VZH_CHANNEL_ID = env_int("VZH_CHANNEL_ID", 1544246587918782504)
 
 VZP_CHANNEL_ID = env_int("VZP_CHANNEL_ID", 1538899458157318165)
+VZP_MANAGER_ROLE_IDS = env_role_ids("VZP_MANAGER_ROLE_IDS")
 VZP_STATS_CHANNEL_ID = env_int("VZP_STATS_CHANNEL_ID", 1563215036233682975)
 COLLECTION_CHANNELS = (VZP_CHANNEL_ID, CONTRACT_CHANNEL_ID)
 for collection_id in COLLECTION_CHANNELS:
@@ -1234,7 +1245,8 @@ async def contract_message_handler(message: discord.Message) -> None:
 
 
 vzp_recruitment = VzpRecruitment(
-    client, VZP_CHANNEL_ID, BASE_DIR / "vzp_recruitment_state.json", log, guild_id=GUILD_ID,
+    client, VZP_CHANNEL_ID, BASE_DIR / "vzp_recruitment_state.json", log,
+    guild_id=GUILD_ID, manager_role_ids=VZP_MANAGER_ROLE_IDS,
 )
 
 

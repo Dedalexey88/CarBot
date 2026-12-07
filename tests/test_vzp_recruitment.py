@@ -88,8 +88,15 @@ class FakeChannel(discord.TextChannel):
 
 
 def user(user_id, name, *roles):
-    return SimpleNamespace(id=user_id, display_name=name, roles=[SimpleNamespace(name=role) for role in roles],
-                           send=mock.AsyncMock())
+    return SimpleNamespace(
+        id=user_id, display_name=name,
+        roles=[role if not isinstance(role, str) else fake_role(index, role) for index, role in enumerate(roles, 100)],
+        send=mock.AsyncMock(),
+    )
+
+
+def fake_role(role_id, name, *, default=False):
+    return SimpleNamespace(id=role_id, name=name, is_default=lambda: default)
 
 
 def interaction(member, channel_id, message=None):
@@ -189,6 +196,32 @@ class VzpRecruitmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.channel.live[0].embed.title, vzp.ANNOUNCEMENT_TITLE)
         self.assertEqual(sum("уже идёт" in click.followup.send.await_args.args[0] for click in clicks), 1)
         self.assertTrue(self.channel.live[0].view.is_persistent())
+
+    async def test_role_name_accepts_formatting_but_not_substrings(self):
+        for name in ("Dep. High VZP", "Dep . High\u00a0VZP", "\u200bHigh  VZP", "𝐇𝐢𝐠𝐡 VZP"):
+            with self.subTest(name=name):
+                self.assertTrue(vzp.can_manage(user(42, "Игрок", name)))
+        self.assertFalse(vzp.can_manage(user(42, "Игрок", "Former High VZP")))
+
+    async def test_roles_by_id_allow_renamed_role_and_reject_name_match(self):
+        self.recruitment = vzp.VzpRecruitment(
+            self.client, self.channel.id, self.state_file, self.log,
+            guild_id=987, manager_role_ids=frozenset({500, 501, 987}),
+        )
+        await self.recruitment.initialize()
+        panel = await self.channel.fetch_message(self.recruitment.panel_id)
+        renamed = user(45, "Командир", fake_role(500, "👑 Штаб"))
+        deputy = user(46, "Заместитель", fake_role(501, "Заместитель ВЗП"))
+        other = user(47, "Игрок", fake_role(502, "High VZP"), fake_role(987, "@everyone", default=True))
+        denied = await self.click(other, panel.view, "Начать сбор реакций", message=panel)
+        denied.response.send_message.assert_awaited_once()
+        self.assertIsNone(self.recruitment.session)
+
+        await self.click(renamed, panel.view, "Начать сбор реакций", message=panel)
+        announcement = await self.channel.fetch_message(self.recruitment.session.message_id)
+        denied = await self.click(other, announcement.view, "Управление сбором")
+        denied.response.send_message.assert_awaited_once()
+        await self.review(deputy, announcement)
 
     async def test_signup_moderation_and_publication(self):
         previous = self.channel.post(embed=discord.Embed(title=vzp.RESULT_TITLE))

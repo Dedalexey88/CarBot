@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import unicodedata
 import uuid
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
@@ -25,8 +26,18 @@ REVIEW_PAGE_SIZE = 4  # Четыре строки игроков и пятая �
 NO_MENTIONS = discord.AllowedMentions.none()
 
 
-def can_manage(user: discord.Member | discord.User) -> bool:
-    return any(role.name.strip().casefold() in ROLE_NAMES for role in getattr(user, "roles", ()))
+def normalize_role_name(name: str) -> str:
+    # Discord позволяет небуквенные пробелы, невидимые символы и стилизованные буквы.
+    text = unicodedata.normalize("NFKC", name)
+    text = "".join(char for char in text if unicodedata.category(char) != "Cf")
+    return " ".join(text.casefold().split()).replace(" .", ".").replace(". ", ".")
+
+
+def can_manage(user: discord.Member | discord.User, role_ids: frozenset[int] = frozenset()) -> bool:
+    roles = getattr(user, "roles", ())
+    if role_ids:
+        return any(role.id in role_ids and not role.is_default() for role in roles)
+    return any(normalize_role_name(role.name) in ROLE_NAMES for role in roles)
 
 
 def has_button(message: discord.Message, custom_id: str) -> bool:
@@ -145,10 +156,11 @@ class ReviewView(RecruitmentView):
 
 class VzpRecruitment:
     def __init__(self, client: discord.Client, channel_id: int, state_file: Path,
-                 log: Callable[[str], None], *, guild_id: int = 0):
+                 log: Callable[[str], None], *, guild_id: int = 0, manager_role_ids: frozenset[int] = frozenset()):
         self.client = client
         self.channel_id = channel_id
         self.guild_id = guild_id
+        self.manager_role_ids = manager_role_ids
         self.state_file = state_file
         self.log = log
         self.lock = asyncio.Lock()
@@ -297,8 +309,8 @@ class VzpRecruitment:
         if not self.channel_id or interaction.channel_id != self.channel_id:
             text = (f"❌ Сбор реакций доступен только в <#{self.channel_id}>."
                     if self.channel_id else "❌ Сбор реакций на ВЗП отключён.")
-        elif moderator and not can_manage(interaction.user):
-            text = "❌ Действие доступно только ролям High VZP и Dep.High VZP."
+        elif moderator and not can_manage(interaction.user, self.manager_role_ids):
+            text = "❌ Нужна одна из ролей: High VZP или Dep.High VZP."
         elif not self.ready:
             text = "❌ Панель ВЗП ещё недоступна. Проверьте права бота в канале."
         else:
