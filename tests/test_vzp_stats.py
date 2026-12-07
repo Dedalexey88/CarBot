@@ -211,7 +211,7 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         channel_id = 1563215036233682975
         channel = Mock(spec=discord.TextChannel)
         channel.send = AsyncMock()
-        client = SimpleNamespace(wait_until_ready=AsyncMock(), is_closed=Mock(side_effect=[False, True]),
+        client = SimpleNamespace(wait_until_ready=AsyncMock(), is_closed=Mock(side_effect=[False, False, True]),
                                  get_channel=Mock(return_value=None), fetch_channel=AsyncMock(return_value=channel))
         with patch.object(stats, "async_playwright", return_value=MagicMock()), \
                 patch.object(stats, "VzpSite", return_value=self.site), patch.object(stats, "POLL_SECONDS", 0):
@@ -222,6 +222,33 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["embed"].title, "Стройка Alta")
         self.assertEqual(payload["allowed_mentions"].to_dict()["parse"], [])
         self.assertEqual(payload["nonce"], new.replace("-", "")[:24])
+
+    async def test_worker_retries_after_driver_dies_on_startup(self):
+        failed_driver = MagicMock()
+        failed_driver.__aenter__.side_effect = Exception("Connection closed while reading from the driver")
+        client = SimpleNamespace(wait_until_ready=AsyncMock(),
+                                 is_closed=Mock(side_effect=[False, False, False, True]))
+        with patch.object(stats, "async_playwright", side_effect=[failed_driver, MagicMock()]) as start, \
+                patch.object(stats, "VzpSite", return_value=self.site), \
+                patch.object(stats.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            await stats.watch_vzp_captures(client, 456, self.path, self.log)
+        self.assertEqual(start.call_count, 2)
+        sleep.assert_any_await(stats.DRIVER_RETRY_SECONDS)
+        self.site.history.assert_awaited_once()
+        self.assertTrue(any("libatomic1" in call.args[0] for call in self.log.call_args_list))
+
+    async def test_manual_test_reports_driver_failure_without_sending(self):
+        failed_driver = MagicMock()
+        failure = Exception("Connection closed while reading from the driver")
+        failed_driver.__aenter__.side_effect = failure
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123))
+        channel.send = AsyncMock()
+        client = SimpleNamespace(get_channel=Mock(return_value=channel))
+        with patch.object(stats, "async_playwright", return_value=failed_driver):
+            with self.assertRaisesRegex(stats.VzpSiteError, "libatomic1") as caught:
+                await stats.send_latest_capture_test(client, 456, guild_id=123)
+        self.assertIs(caught.exception.__cause__, failure)
+        channel.send.assert_not_awaited()
 
     async def test_manual_test_uses_latest_completed_capture_without_dedupe(self):
         pending, incomplete, latest, older = (str(uuid4()) for _ in range(4))

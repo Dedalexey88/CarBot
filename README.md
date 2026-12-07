@@ -20,6 +20,19 @@ python main.py
 
 В Discord Developer Portal включите **Message Content Intent** и **Server Members Intent**.
 
+## Деплой в Linux-контейнере
+
+В корне проекта есть [Dockerfile](Dockerfile): при сборке устанавливаются `libatomic1` для
+драйвера Playwright, Chromium и его системные библиотеки. `pip install` сам по себе их не ставит.
+
+На Railway запушьте изменения и запустите **новую сборку**. В Build Logs проверьте строку
+`Using detected Dockerfile!`. Если задан пользовательский Start Command, удалите его, чтобы
+использовалась команда из образа (`python main.py`). Существующие переменные сервиса,
+включая `DISCORD_TOKEN`, `GUILD_ID` и `VZP_MANAGER_ROLE_IDS`, менять не нужно.
+
+Ошибка `libatomic.so.1: cannot open shared object file` означает, что запущен образ без системной
+зависимости. Обычный перезапуск старого образа её не добавит.
+
 ## Переменные окружения (файл `.env`)
 
 | Переменная | Обязательно | Назначение |

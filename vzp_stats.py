@@ -6,7 +6,7 @@ import datetime as dt
 import io
 import json
 import os
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 from uuid import UUID
@@ -19,6 +19,7 @@ SITE_URL = "https://vzp-gta5rp.com"
 FAMILY_ID = 112217
 FAMILY_PATH = f"/families/{FAMILY_ID}"
 POLL_SECONDS = 30
+DRIVER_RETRY_SECONDS = 60
 PENDING_LABELS = {"идёт", "идет", "в процессе"}
 
 # Сайт больше не отдаёт старый JSON API. Используем публичные ссылки и таблицы,
@@ -49,7 +50,11 @@ CAPTURE_DOM = """heading => {
 
 
 class VzpSiteError(Exception):
-    """Сайт не вернул доступные данные капта."""
+    """Сайт или окружение не позволяют загрузить статистику капта."""
+
+
+class VzpDriverStartError(VzpSiteError):
+    """Драйвер Playwright завершился до подключения браузера."""
 
 
 class VzpSite:
@@ -346,7 +351,14 @@ class CapturePublisher:
 
 @asynccontextmanager
 async def _open_site() -> AsyncIterator[VzpSite]:
-    async with async_playwright() as playwright:
+    async with AsyncExitStack() as stack:
+        try:
+            playwright = await stack.enter_async_context(async_playwright())
+        except Exception as exc:
+            # Playwright can raise a plain Exception when its driver process exits.
+            raise VzpDriverStartError(
+                "не запустился драйвер Playwright; пересоберите Linux-контейнер с libatomic1 и Chromium"
+            ) from exc
         site = VzpSite(playwright)
         try:
             yield site
@@ -396,14 +408,21 @@ async def watch_vzp_captures(client: discord.Client, channel_id: int, state_path
     async def publish(capture_id: str, event: dict[str, Any]) -> None:
         await _send_capture(await _stats_channel(client, channel_id), event)
 
-    async with _open_site() as site:
-        log(f"✅ ВЗП: опрос истории семьи {FAMILY_ID} каждые {POLL_SECONDS} секунд → канал {channel_id}.")
-        loop = asyncio.get_running_loop()
-        while not client.is_closed():
-            started = loop.time()
-            try:
-                await publisher.poll(site, publish)
-            except (BrowserError, VzpSiteError, asyncio.TimeoutError, OSError, ValueError,
-                    KeyError, TypeError, discord.HTTPException) as exc:
-                log(f"⚠️ Статистика ВЗП: {type(exc).__name__}: {exc}")
-            await asyncio.sleep(max(0.0, POLL_SECONDS - (loop.time() - started)))
+    loop = asyncio.get_running_loop()
+    while not client.is_closed():
+        try:
+            async with _open_site() as site:
+                log(f"✅ ВЗП: опрос истории семьи {FAMILY_ID} каждые {POLL_SECONDS} секунд → канал {channel_id}.")
+                while not client.is_closed():
+                    started = loop.time()
+                    try:
+                        await publisher.poll(site, publish)
+                    except (BrowserError, VzpSiteError, asyncio.TimeoutError, OSError, ValueError,
+                            KeyError, TypeError, discord.HTTPException) as exc:
+                        log(f"⚠️ Статистика ВЗП: {type(exc).__name__}: {exc}")
+                    await asyncio.sleep(max(0.0, POLL_SECONDS - (loop.time() - started)))
+        except VzpDriverStartError as exc:
+            log(f"⚠️ Статистика ВЗП: {exc} ({exc.__cause__}). Повтор через {DRIVER_RETRY_SECONDS} сек.")
+            await asyncio.sleep(DRIVER_RETRY_SECONDS)
+        else:
+            return
