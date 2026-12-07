@@ -1,1 +1,3 @@
 discord.py>=2.4,<3
+playwright>=1.48,<2
+tzdata; sys_platform == "win32"

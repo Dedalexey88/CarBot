@@ -1,0 +1,185 @@
+"""Офлайн-тесты истории каптов и отправки в Discord."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from uuid import uuid4
+
+import discord
+
+import vzp_stats as stats
+
+
+def match(capture_id, winner=False):
+    return {"eventId": capture_id, "isAttackerWin": winner}
+
+
+def player(name, kills, shots, damage, hit, hs):
+    return {"charName": name, "kills": kills, "shots": shots, "damage": damage, "hitPercent": hit, "hsPercent": hs}
+
+
+def detail(capture_id):
+    return {
+        **match(capture_id),
+        "pointName": "Стройка Alta", "map": None, "maxPlayers": 5,
+        "attackerName": "Decepticons", "defenderName": "Clan Soprano", "winnerName": "Clan Soprano",
+        "startedAt": "2026-11-30T22:51:32.000Z", "endedAt": "2026-11-30T23:14:57.000Z",
+        "attackerStats": {"kills": 0, "damage": 260, "headshots": 3},
+        "defenderStats": {"kills": 4, "damage": 728, "headshots": 11},
+        "attackers": [player("Timur_Decepticonez", 0, 63, 97, 22.2, 3.2),
+                      player("Grisha_Decepticonov", 0, 0, 0, 0, 0)],
+        "defenders": [player("Lesha_Krug", 2, 152, 313, 27, 6.6)],
+    }
+
+
+class CapturePostTests(unittest.TestCase):
+    def test_card_matches_the_website(self):
+        embed, attachment = stats.capture_post(detail(str(uuid4())))
+        self.assertIsNone(attachment)
+        self.assertEqual(embed.title, "Стройка Alta")
+        expected = (
+            "Победа защитников\nАтака: Decepticons\nЗащита: Clan Soprano\nМакс. игроков: 5\n"
+            "Победитель: Clan Soprano\n30.11.2026 22:51:32 → 30.11.2026 23:14:57"
+        )
+        self.assertTrue(embed.description.startswith(expected))
+        self.assertIn("**Decepticons**\nKills: 0\nDamage: 260\nHS: 3", embed.description)
+        self.assertIn("**Clan Soprano**\nWINNER\nKills: 4\nDamage: 728\nHS: 11", embed.description)
+        self.assertIn("ИГРОК K SHOTS DMG HIT% HS%", " ".join(embed.description.split()))
+        self.assertIn("Timur_Decepticonez 0 63 97 22.2% 3.2%", " ".join(embed.description.split()))
+        self.assertIn("Grisha_Decepticonov 0 0 0 0% 0%", " ".join(embed.description.split()))
+        self.assertIn("Lesha_Krug 2 152 313 27% 6.6%", " ".join(embed.description.split()))
+
+    def test_attacking_team_can_win(self):
+        event = detail(str(uuid4()))
+        event.update(isAttackerWin=True, winnerName="Decepticons")
+        embed, _ = stats.capture_post(event)
+        self.assertIn("Победа атакующих", embed.description)
+        self.assertIn("**Decepticons**\nWINNER", embed.description)
+        self.assertEqual(embed.description.count("WINNER"), 1)
+
+    def test_long_tables_are_preserved_in_an_attachment(self):
+        event = detail(str(uuid4()))
+        event["defenders"] = [player(f"Player_{i:03d}", 1, 10, 20, 30, 0) for i in range(180)]
+        embed, attachment = stats.capture_post(event)
+        self.assertLessEqual(len(embed.description), 4096)
+        self.assertIn("во вложении", embed.description)
+        self.assertIn("Timur_Decepticonez", attachment.fp.getvalue().decode("utf-8"))
+        self.assertIn("Player_179", attachment.fp.getvalue().decode("utf-8"))
+        attachment.close()
+
+
+class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "state.json"
+        self.log = Mock()
+        self.publisher = stats.CapturePublisher(self.path, self.log)
+        self.site = SimpleNamespace(history=AsyncMock(return_value=[]), capture=AsyncMock(side_effect=detail), browser=None)
+        self.publish = AsyncMock()
+
+    async def test_first_poll_skips_archive_and_next_poll_publishes_once_after_restart(self):
+        old, older_new, latest = (str(uuid4()) for _ in range(3))
+        self.site.history.return_value = [match(old)]
+        await self.publisher.poll(self.site, self.publish)
+        self.publish.assert_not_awaited()
+        self.site.capture.assert_not_awaited()
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [old])
+
+        self.site.history.return_value = [match(latest), match(older_new), match(old), match(latest)]
+        restarted = stats.CapturePublisher(self.path, self.log)
+        await restarted.poll(self.site, self.publish)
+        self.assertEqual([call.args[0] for call in self.publish.await_args_list], [older_new, latest])
+
+        restarted = stats.CapturePublisher(self.path, self.log)
+        await restarted.poll(self.site, self.publish)
+        self.assertEqual(self.publish.await_count, 2)
+
+    async def test_pending_capture_is_sent_only_after_full_details_arrive(self):
+        pending = str(uuid4())
+        self.site.history.return_value = [match(pending, None)]
+        await self.publisher.poll(self.site, self.publish)
+        self.site.capture.assert_not_awaited()
+
+        self.site.history.return_value = [match(pending, False)]
+        self.site.capture.side_effect = None
+        self.site.capture.return_value = {**detail(pending), "endedAt": None}
+        await self.publisher.poll(self.site, self.publish)
+        self.publish.assert_not_awaited()
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [])
+
+        self.site.capture.return_value = detail(pending)
+        await self.publisher.poll(self.site, self.publish)
+        self.publish.assert_awaited_once_with(pending, detail(pending))
+
+    async def test_discord_send_failure_leaves_capture_for_retry(self):
+        await self.publisher.poll(self.site, self.publish)
+        new = str(uuid4())
+        self.site.history.return_value = [match(new)]
+        error = discord.HTTPException(SimpleNamespace(status=503, reason="Unavailable"), "test")
+        self.publish.side_effect = error
+        with self.assertRaises(discord.HTTPException):
+            await self.publisher.poll(self.site, self.publish)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [])
+        self.publish.side_effect = None
+        await self.publisher.poll(self.site, self.publish)
+        self.assertEqual(self.publish.await_count, 2)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), [new])
+
+    async def test_invalid_history_does_not_initialize_state(self):
+        self.site.history.return_value = {"error": "Недоступно"}
+        with self.assertRaises(ValueError):
+            await self.publisher.poll(self.site, self.publish)
+        self.assertFalse(self.path.exists())
+
+    async def test_worker_sends_embeds_to_requested_channel_without_mentions(self):
+        self.path.write_text("[]", encoding="utf-8")
+        new = str(uuid4())
+        self.site.history.return_value = [match(new)]
+        channel_id = 1563215036233682975
+        channel = Mock(spec=discord.TextChannel)
+        channel.send = AsyncMock()
+        client = SimpleNamespace(wait_until_ready=AsyncMock(), is_closed=Mock(side_effect=[False, True]),
+                                 get_channel=Mock(return_value=None), fetch_channel=AsyncMock(return_value=channel))
+        with patch.object(stats, "async_playwright", return_value=MagicMock()), \
+                patch.object(stats, "VzpSite", return_value=self.site), patch.object(stats, "POLL_SECONDS", 0):
+            await stats.watch_vzp_captures(client, channel_id, self.path, self.log)
+        client.fetch_channel.assert_awaited_once_with(channel_id)
+        channel.send.assert_awaited_once()
+        payload = channel.send.await_args.kwargs
+        self.assertEqual(payload["embed"].title, "Стройка Alta")
+        self.assertEqual(payload["allowed_mentions"].to_dict()["parse"], [])
+        self.assertEqual(payload["nonce"], new.replace("-", "")[:24])
+
+    async def test_manual_test_uses_latest_completed_capture_without_dedupe(self):
+        pending, incomplete, latest, older = (str(uuid4()) for _ in range(4))
+        self.site.history.return_value = [match(pending, None), match(incomplete), match(latest), match(older)]
+        self.site.capture.side_effect = lambda capture_id: (
+            {**detail(capture_id), "endedAt": None} if capture_id == incomplete else detail(capture_id)
+        )
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123))
+        channel.send = AsyncMock()
+        client = SimpleNamespace(get_channel=Mock(return_value=channel))
+        with patch.object(stats, "async_playwright", return_value=MagicMock()), \
+                patch.object(stats, "VzpSite", return_value=self.site):
+            for _ in range(2):
+                self.assertIs(await stats.send_latest_capture_test(client, 456, guild_id=123), channel.send.return_value)
+        self.assertEqual([call.args[0] for call in self.site.capture.await_args_list], [incomplete, latest] * 2)
+        self.assertEqual(channel.send.await_count, 2)
+        payload = channel.send.await_args.kwargs
+        self.assertIn("Тестовая статистика ВЗП", payload["content"])
+        self.assertEqual(payload["embed"].title, "Стройка Alta")
+        self.assertNotIn("nonce", payload)
+        self.assertFalse(self.path.exists())
+
+    async def test_manual_test_cannot_send_to_another_guild(self):
+        channel = Mock(spec=discord.TextChannel, guild=SimpleNamespace(id=123))
+        channel.send = AsyncMock()
+        client = SimpleNamespace(get_channel=Mock(return_value=channel))
+        with patch.object(stats, "async_playwright") as browser:
+            with self.assertRaises(stats.VzpSiteError):
+                await stats.send_latest_capture_test(client, 456, guild_id=789)
+        browser.assert_not_called()
+        channel.send.assert_not_awaited()

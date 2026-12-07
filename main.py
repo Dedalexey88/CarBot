@@ -6,8 +6,7 @@
   * состояние машин сохраняется в JSON атомарно (дата аренды — ISO-строка);
   * таймеры аренды привязаны к «поколению» и не освобождают чужую аренду;
   * панель машин не превышает лимиты Discord (5 кнопок в ряд, до 25 компонентов);
-  * сбор ВЗП имеет одно активное состояние, не перетирается старым таймером,
-    корректно завершается при достижении цели и не превышает лимиты embed/UI;
+  * ВЗП: сбор реакций с подтверждением и публикацией списка руководством;
   * фоновый цикл оповещений запускается один раз и не дублируется при реконнекте;
   * ошибки взаимодействий перехватываются и не «вешают» кнопки.
 """
@@ -23,7 +22,6 @@ import math
 import os
 import sys
 import uuid
-from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -32,6 +30,8 @@ from zoneinfo import ZoneInfo
 import discord
 from discord import app_commands
 from discord.ui import Button, Modal, Select, TextInput, View
+
+from vzp_recruitment import StartView as VzpStartView, VzpRecruitment
 
 # ---------------------------------------------------------------------------
 # Консоль и пути
@@ -83,9 +83,6 @@ DEFAULT_CARS = [
 
 CAR_PAGE_SIZE = 5  # 5 кнопок «взять» + 5 «освободить» + навигация
 CAR_MAX_MINUTES = 120
-VZP_DURATION = 10 * 60
-VZP_REMINDERS = (150, 300, 450)
-VZP_MAX_MEMBERS = 25
 CONTRACT_DURATION = 10 * 60
 CONTRACT_NOTIFICATIONS = ((150, 7, 30), (300, 5, 0), (450, 2, 30))
 CONTRACT_MIN_MEMBERS = 2
@@ -108,8 +105,8 @@ def env_int(name: str, default: int = 0) -> int:
 
 
 GUILD_ID = env_int("GUILD_ID")
-CONTRACT_CHANNEL_ID = env_int("CONTRACT_CHANNEL_ID")
-CAR_CHANNEL_ID = env_int("CAR_CHANNEL_ID")
+CONTRACT_CHANNEL_ID = env_int("CONTRACT_CHANNEL_ID", 1514230445825593424)
+CAR_CHANNEL_ID = env_int("CAR_CHANNEL_ID", 1525982684281704599)
 LOG_CHANNEL_ID = env_int("LOG_CHANNEL_ID")
 
 # Каналы игровых событий. Можно переопределить через переменные окружения.
@@ -119,12 +116,13 @@ CHR_CHANNEL_ID = env_int("CHR_CHANNEL_ID", 1544246587918782504)
 DROP_CHANNEL_ID = env_int("DROP_CHANNEL_ID", 1544246587918782504)
 VZH_CHANNEL_ID = env_int("VZH_CHANNEL_ID", 1544246587918782504)
 
-VZP_CHANNELS = [
-    1523341052680081408,
-    1538899458157318165,
-    1523341229289640157,
-]
-VZP_CHANNEL_ID = VZP_CHANNELS[0]
+VZP_CHANNEL_ID = env_int("VZP_CHANNEL_ID", 1538899458157318165)
+VZP_STATS_CHANNEL_ID = env_int("VZP_STATS_CHANNEL_ID", 1563215036233682975)
+COLLECTION_CHANNELS = (VZP_CHANNEL_ID, CONTRACT_CHANNEL_ID)
+for collection_id in COLLECTION_CHANNELS:
+    if collection_id and (COLLECTION_CHANNELS.count(collection_id) > 1
+                          or collection_id in (VZP_STATS_CHANNEL_ID, CAR_CHANNEL_ID)):
+        raise SystemExit("❌ Для сборов ВЗП, контрактов, статистики и машин укажите разные каналы.")
 
 
 def log(message: str) -> None:
@@ -543,10 +541,11 @@ async def cleanup_channel(channel_id: int, keep_last: int = 10, exclude_ids: Opt
         candidates = [
             msg for msg in messages
             if msg.id not in exclude and not msg.pinned and client.user and msg.author.id == client.user.id
+            and (channel_id != CONTRACT_CHANNEL_ID or not is_contract_panel(msg))
         ]
         if len(candidates) <= keep_last:
             return
-        candidates.sort(key=lambda m: m.created_at)
+        candidates.sort(key=lambda m: (m.created_at, m.id))
         for msg in candidates[:-keep_last]:
             try:
                 await msg.delete()
@@ -745,6 +744,9 @@ cars_store.on_expired = handle_car_expired
 # Контракты
 # ---------------------------------------------------------------------------
 
+CONTRACT_SUCCESS_TITLE = "✅ Контракт сформирован!"
+CONTRACT_CLEANUP_INTERVAL = 60 * 60
+
 contracts: dict[str, dict[str, Any]] = {}
 contracts_lock = asyncio.Lock()
 
@@ -814,19 +816,21 @@ async def create_contract(author: discord.abc.User, name: str) -> Optional[str]:
             embed=build_contract_embed(contract),
             view=build_contract_view(contract_id),
         )
+        contract["message_id"] = message.id
+        contract["timer_task"] = asyncio.create_task(contract_timer(contract_id))
+        return contract_id
     except discord.HTTPException as exc:
         log(f"❌ Не удалось отправить контракт: {exc}")
-        contracts.pop(contract_id, None)
         return None
-
-    contract["message_id"] = message.id
-    contract["timer_task"] = asyncio.create_task(contract_timer(contract_id))
-    return contract_id
+    finally:
+        if contract["timer_task"] is None:
+            async with contracts_lock:
+                contracts.pop(contract_id, None)
 
 
 async def update_contract_message(contract_id: str) -> None:
     contract = contracts.get(contract_id)
-    if contract is None:
+    if contract is None or contract.get("finished"):
         return
     channel = client.get_channel(CONTRACT_CHANNEL_ID)
     if channel is None:
@@ -841,12 +845,15 @@ async def update_contract_message(contract_id: str) -> None:
             return
         except discord.HTTPException:
             contract["message_id"] = None
-    try:
-        message = await channel.send(content="@Контракт @everyone", embed=embed, view=view)
-    except discord.HTTPException as exc:
-        log(f"❌ Не удалось обновить контракт: {exc}")
-        return
-    contract["message_id"] = message.id
+    async with contracts_lock:
+        if contracts.get(contract_id) is not contract or contract.get("finished"):
+            return
+        try:
+            message = await channel.send(content="@Контракт @everyone", embed=embed, view=view)
+        except discord.HTTPException as exc:
+            log(f"❌ Не удалось обновить контракт: {exc}")
+            return
+        contract["message_id"] = message.id
 
 
 class SkillSelectView(SafeView):
@@ -972,59 +979,233 @@ async def contract_timer(contract_id: str) -> None:
 
 
 async def finish_contract(contract_id: str, *, timed_out: bool = False) -> None:
-    contract = contracts.get(contract_id)
-    if contract is None or contract.get("finished"):
-        return
-    contract["finished"] = True
+    async with contracts_lock:
+        contract = contracts.get(contract_id)
+        if contract is None or contract.get("finished"):
+            return
+        contract["finished"] = True
 
     task = contract.get("timer_task")
     if task is not None and task is not asyncio.current_task():
         task.cancel()
 
-    channel = client.get_channel(CONTRACT_CHANNEL_ID)
-    members = contract["members"]
+    try:
+        channel = client.get_channel(CONTRACT_CHANNEL_ID)
+        if channel is None:
+            return
 
-    if channel is not None:
-        for message_id in contract.get("notifications", []):
+        message_ids = list(contract.get("notifications", []))
+        if message_id := contract.get("message_id"):
+            message_ids.append(message_id)
+        for message_id in message_ids:
             try:
                 msg = await channel.fetch_message(message_id)
                 await msg.delete()
             except discord.HTTPException:
                 pass
-        message_id = contract.get("message_id")
-        if message_id:
-            try:
-                msg = await channel.fetch_message(message_id)
-                await msg.delete()
-            except discord.HTTPException:
-                pass
 
-    success = len(members) >= CONTRACT_MIN_MEMBERS
+        members = contract["members"]
+        if len(members) >= CONTRACT_MIN_MEMBERS:
+            embed = discord.Embed(title=CONTRACT_SUCCESS_TITLE, description=f"**{contract['name']}**",
+                                  color=discord.Color.green())
+            embed.add_field(name="Создал", value=contract["author"], inline=True)
+            lines = [f"**{item['name']}**\n  📊 Навыки: {item.get('skill', 'Не указаны')}" for item in members.values()]
+            embed.add_field(name=f"👥 Участники ({len(members)} человек)",
+                            value=clip_lines(lines), inline=False)
+            embed.set_footer(text="Удачи в выполнении контракта! 🍀")
+            await channel.send(content="@Контракт @everyone", embed=embed)
+        else:
+            lines = [f"• {item['name']}" for item in members.values()] or ["🔴 Никто не записался"]
+            await channel.send(
+                f"❌ **Сбор на контракт «{contract['name']}» провалился!**\n"
+                f"**Создал:** {contract['author']}\n"
+                f"**Записалось:** {len(members)} человек\n"
+                f"**Список записавшихся:**\n{clip_lines(lines)}"
+            )
+    except discord.HTTPException as exc:
+        log(f"⚠️ Не удалось опубликовать итог контракта: {exc}")
+    finally:
+        # Очистка пропускает также контракт, итог которого ещё публикуется.
+        async with contracts_lock:
+            contracts.pop(contract_id, None)
 
-    if channel is not None:
+
+CONTRACT_START_BUTTON_ID = "carbot:contract:start"
+CONTRACT_PANEL_FILE = BASE_DIR / "contract_panel_id.txt"
+
+
+def is_contract_panel(message: discord.Message) -> bool:
+    return any(
+        getattr(button, "custom_id", None) == CONTRACT_START_BUTTON_ID
+        for row in message.components for button in getattr(row, "children", ())
+    )
+
+
+async def create_contract_from_interaction(interaction: discord.Interaction, name: str) -> None:
+    if not CONTRACT_CHANNEL_ID or interaction.channel_id != CONTRACT_CHANNEL_ID:
+        await respond(interaction, f"❌ Сбор можно начать только в канале <#{CONTRACT_CHANNEL_ID}>.")
+        return
+    name = name.strip()[:100]
+    if not name:
+        await respond(interaction, "❌ Введите название контракта.")
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    if await create_contract(interaction.user, name) is None:
+        await respond(interaction, "❌ Не удалось создать контракт (проверьте канал и права бота).")
+        return
+    await respond(interaction, f"✅ Контракт **{discord.utils.escape_markdown(name)}** успешно создан!")
+
+
+class ContractStartModal(SafeModal):
+    def __init__(self):
+        super().__init__(title="Начать сбор на контракт", timeout=300)
+        self.contract_name = TextInput(label="Название контракта", required=True, max_length=100)
+        self.add_item(self.contract_name)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await create_contract_from_interaction(interaction, self.contract_name.value)
+
+
+class ContractStartView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Начать сбор на контракт", style=discord.ButtonStyle.success,
+                       custom_id=CONTRACT_START_BUTTON_ID, emoji="📋")
+    async def start_contract(self, interaction: discord.Interaction, button: Button) -> None:
+        if not CONTRACT_CHANNEL_ID or interaction.channel_id != CONTRACT_CHANNEL_ID:
+            await respond(interaction, f"❌ Сбор можно начать только в канале <#{CONTRACT_CHANNEL_ID}>.")
+            return
+        await interaction.response.send_modal(ContractStartModal())
+
+
+async def ensure_contract_panel(
+    *, channel: Optional[discord.abc.Messageable] = None, require_history: bool = False,
+) -> Optional[discord.Message]:
+    """Возвращает существующую постоянную панель или публикует её."""
+    if not CONTRACT_CHANNEL_ID or client.user is None:
+        return None
+    bot_id = client.user.id
+    try:
+        if channel is None:
+            channel = client.get_channel(CONTRACT_CHANNEL_ID) or await client.fetch_channel(CONTRACT_CHANNEL_ID)
+        if not isinstance(channel, discord.abc.Messageable):
+            log(f"⚠️ Канал {CONTRACT_CHANNEL_ID} не поддерживает публикацию панели контрактов.")
+            return None
+
+        saved_id = None
         try:
-            if success:
-                embed = discord.Embed(title="✅ Контракт сформирован!", description=f"**{contract['name']}**",
-                                      color=discord.Color.green())
-                embed.add_field(name="Создал", value=contract["author"], inline=True)
-                lines = [f"**{item['name']}**\n  📊 Навыки: {item.get('skill', 'Не указаны')}" for item in members.values()]
-                embed.add_field(name=f"👥 Участники ({len(members)} человек)",
-                                value=clip_lines(lines), inline=False)
-                embed.set_footer(text="Удачи в выполнении контракта! 🍀")
-                message = await channel.send(content="@Контракт @everyone", embed=embed)
-                await cleanup_channel(CONTRACT_CHANNEL_ID, keep_last=10, exclude_ids=[message.id])
-            else:
-                lines = [f"• {item['name']}" for item in members.values()] or ["🔴 Никто не записался"]
-                await channel.send(
-                    f"❌ **Сбор на контракт «{contract['name']}» провалился!**\n"
-                    f"**Создал:** {contract['author']}\n"
-                    f"**Записалось:** {len(members)} человек\n"
-                    f"**Список записавшихся:**\n{clip_lines(lines)}"
-                )
-        except discord.HTTPException as exc:
-            log(f"⚠️ Не удалось опубликовать итог контракта: {exc}")
+            saved_id = int(CONTRACT_PANEL_FILE.read_text(encoding="ascii"))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            log(f"⚠️ Не удалось прочитать ID панели контрактов: {exc}")
 
-    contracts.pop(contract_id, None)
+        panel = None
+        if saved_id and saved_id > 0:
+            try:
+                message = await channel.fetch_message(saved_id)
+                if message.author.id == bot_id and is_contract_panel(message):
+                    panel = message
+            except discord.NotFound:
+                pass
+
+        if panel is None:
+            try:
+                async for message in channel.history(limit=None):
+                    if message.author.id == bot_id and is_contract_panel(message):
+                        panel = message
+                        break
+            except discord.Forbidden:
+                if require_history:
+                    raise
+                # При запуске панель можно опубликовать и без права читать историю.
+        if panel is None:
+            panel = await channel.send(
+                "📋 **Сбор на контракт**\nНажмите кнопку и введите название контракта.",
+                view=ContractStartView(), allowed_mentions=discord.AllowedMentions.none(),
+            )
+    except discord.HTTPException as exc:
+        log(f"⚠️ Не удалось открыть панель контрактов в канале {CONTRACT_CHANNEL_ID}: {exc}")
+        return None
+
+    if saved_id != panel.id:
+        try:
+            tmp = CONTRACT_PANEL_FILE.with_suffix(".tmp")
+            tmp.write_text(f"{panel.id}\n", encoding="ascii")
+            tmp.replace(CONTRACT_PANEL_FILE)
+        except OSError as exc:
+            log(f"⚠️ Не удалось сохранить ID панели контрактов: {exc}")
+    if not panel.pinned:
+        try:
+            await panel.pin(reason="Постоянная панель сбора на контракт CarBot")
+        except discord.HTTPException as exc:
+            log(f"⚠️ Панель контрактов доступна, но не закреплена: {exc}")
+    return panel
+
+
+async def cleanup_contract_channel() -> None:
+    if not CONTRACT_CHANNEL_ID or client.user is None:
+        return
+    bot_id = client.user.id
+    async with contracts_lock:
+        if contracts:
+            return
+        try:
+            channel = client.get_channel(CONTRACT_CHANNEL_ID) or await client.fetch_channel(CONTRACT_CHANNEL_ID)
+            if not isinstance(channel, discord.TextChannel) or (GUILD_ID and channel.guild.id != GUILD_ID):
+                log(f"⚠️ Очистка контрактов пропущена: {CONTRACT_CHANNEL_ID} должен быть текстовым каналом настроенного сервера.")
+                return
+
+            me = channel.guild.me
+            permissions = channel.permissions_for(me) if me is not None else None
+            if not (permissions and permissions.view_channel and permissions.read_message_history
+                    and permissions.manage_messages):
+                log(f"⚠️ Очистка контрактов пропущена: нет прав на чтение или удаление в {CONTRACT_CHANNEL_ID}.")
+                return
+
+            panel = await ensure_contract_panel(channel=channel, require_history=True)
+            if panel is None:
+                return
+
+            latest_result_id = None
+            panel_found = False
+            # Discord возвращает историю от новых сообщений к старым. Без найденного
+            # итога просматриваем её до конца, чтобы не принять старый итог за отсутствующий.
+            async for message in channel.history(limit=None):
+                if message.author.id != bot_id:
+                    continue
+                if message.id == panel.id and is_contract_panel(message):
+                    panel_found = True
+                if latest_result_id is None and any(embed.title == CONTRACT_SUCCESS_TITLE for embed in message.embeds):
+                    latest_result_id = message.id
+                if panel_found and latest_result_id is not None:
+                    break
+
+            if not panel_found:
+                log(f"⚠️ Очистка контрактов пропущена: постоянная панель не подтверждена по истории {CONTRACT_CHANNEL_ID}.")
+                return
+
+            protected_ids = {panel.id, latest_result_id}
+            await channel.purge(
+                limit=None, check=lambda message: message.id not in protected_ids,
+                reason="Плановая очистка канала контрактов CarBot",
+            )
+        except discord.HTTPException as exc:
+            log(f"⚠️ Ошибка очистки контрактов в {CONTRACT_CHANNEL_ID}: {exc}")
+
+
+async def contract_cleanup_loop() -> None:
+    while not client.is_closed():
+        await asyncio.sleep(CONTRACT_CLEANUP_INTERVAL)
+        if client.is_closed():
+            return
+        try:
+            await cleanup_contract_channel()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log(f"❌ Ошибка в цикле очистки контрактов: {type(exc).__name__}: {exc}")
 
 
 async def contract_message_handler(message: discord.Message) -> None:
@@ -1052,334 +1233,9 @@ async def contract_message_handler(message: discord.Message) -> None:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class VzpSession:
-    generation: str
-    channel_id: int
-    author_id: int
-    text: str
-    kind: str
-    target: int
-    started_at: dt.datetime
-    members: dict[int, dict[str, Any]] = field(default_factory=dict)
-    selections: dict[int, int] = field(default_factory=dict)
-    message_id: Optional[int] = None
-    task: Optional[asyncio.Task] = None
-    finished: bool = False
-
-    @property
-    def kind_label(self) -> str:
-        return "⚔️ Атака" if self.kind == "attack" else "🛡️ Защита"
-
-    @property
-    def kind_emoji(self) -> str:
-        return "⚔️" if self.kind == "attack" else "🛡️"
-
-    def pending(self) -> dict[int, dict[str, Any]]:
-        return {uid: data for uid, data in self.members.items() if data.get("approved") is None}
-
-    def seconds_left(self) -> int:
-        return max(0, int(VZP_DURATION - (now_utc() - self.started_at).total_seconds()))
-
-
-vzp_session: Optional[VzpSession] = None
-vzp_lock = asyncio.Lock()
-
-
-def build_vzp_embed(session: VzpSession) -> discord.Embed:
-    pending = [f"• {data['name']}" for data in session.members.values() if data.get("approved") is None]
-    approved = [f"• {data['name']}" for data in session.members.values() if data.get("approved") is True]
-    rejected = [f"• {data['name']}" for data in session.members.values() if data.get("approved") is False]
-
-    left = session.seconds_left()
-    if left > 0:
-        time_left = f"⏰ Осталось: {left // 60} мин {left % 60} сек"
-    else:
-        time_left = "⏰ Время вышло!"
-
-    embed = discord.Embed(
-        title=f"{session.kind_emoji} Сбор на ВЗП",
-        description=f"**{session.text}**",
-        color=discord.Color.blue(),
-    )
-    embed.add_field(
-        name="📊 Статус",
-        value=f"Тип: {session.kind_label}\nУчастников: {len(session.members)}/{session.target}\n{time_left}",
-        inline=False,
-    )
-    if pending:
-        embed.add_field(name="⏳ Ожидают подтверждения", value=clip_lines(pending), inline=False)
-    if approved:
-        embed.add_field(name="✅ Подтверждены", value=clip_lines(approved), inline=False)
-    if rejected:
-        embed.add_field(name="❌ Отклонены", value=clip_lines(rejected), inline=False)
-    embed.set_footer(text="Нажмите кнопку, чтобы записаться или отписаться")
-    return embed
-
-
-class VzpView(SafeView):
-    def __init__(self, session: VzpSession):
-        super().__init__(timeout=None)
-        self.session = session
-        generation = session.generation[:8]
-
-        join = Button(label="✅ Записаться на ВЗП", style=discord.ButtonStyle.success,
-                      custom_id=f"vzp_join_{generation}", row=0)
-        join.callback = self._join
-        self.add_item(join)
-
-        leave = Button(label="❌ Отписаться от ВЗП", style=discord.ButtonStyle.danger,
-                       custom_id=f"vzp_leave_{generation}", row=0)
-        leave.callback = self._leave
-        self.add_item(leave)
-
-        pending = list(session.pending().items())[:VZP_MAX_MEMBERS]
-        if pending:
-            options = [
-                discord.SelectOption(label=short_name(data["name"], 100), value=str(uid))
-                for uid, data in pending
-            ]
-            self.select = Select(placeholder="Участник для подтверждения", options=options,
-                                 min_values=1, max_values=1, row=1,
-                                 custom_id=f"vzp_pick_{generation}")
-            self.select.callback = self._select_member
-            self.add_item(self.select)
-
-            approve = Button(label="✅ Подтвердить", style=discord.ButtonStyle.success,
-                             custom_id=f"vzp_ok_{generation}", row=2)
-            approve.callback = self._approve_selected
-            self.add_item(approve)
-
-            reject = Button(label="❌ Отклонить", style=discord.ButtonStyle.danger,
-                            custom_id=f"vzp_no_{generation}", row=2)
-            reject.callback = self._reject_selected
-            self.add_item(reject)
-
-    def _current(self) -> Optional[VzpSession]:
-        session = self.session
-        if session.finished or vzp_session is not session:
-            return None
-        return session
-
-    async def _join(self, interaction: discord.Interaction) -> None:
-        session = self._current()
-        if session is None:
-            await respond(interaction, "❌ Сбор уже завершён!")
-            return
-        user_id = interaction.user.id
-        if user_id in session.members:
-            await respond(interaction, "❌ Вы уже записаны!")
-            return
-        if len(session.members) >= session.target:
-            await respond(interaction, f"❌ Достигнут максимум участников ({session.target})!")
-            return
-        session.members[user_id] = {"name": interaction.user.display_name, "approved": None}
-        await respond(interaction, "✅ Вы записались на ВЗП!")
-        if len(session.members) >= session.target:
-            await finish_vzp(session, success=True)
-        else:
-            await update_vzp_message(session)
-
-    async def _leave(self, interaction: discord.Interaction) -> None:
-        session = self._current()
-        if session is None:
-            await respond(interaction, "❌ Сбор уже завершён!")
-            return
-        user_id = interaction.user.id
-        if user_id not in session.members:
-            await respond(interaction, "❌ Вы не записаны!")
-            return
-        del session.members[user_id]
-        await respond(interaction, "❌ Вы отписались от ВЗП!")
-        await update_vzp_message(session)
-
-    async def _select_member(self, interaction: discord.Interaction) -> None:
-        session = self._current()
-        if session is None:
-            await respond(interaction, "❌ Сбор уже завершён!")
-            return
-        if interaction.user.id != session.author_id:
-            await respond(interaction, "❌ Только создатель сбора может подтверждать участников!")
-            return
-        try:
-            user_id = int(self.select.values[0])
-        except (IndexError, TypeError, ValueError):
-            await respond(interaction, "❌ Не удалось определить участника.")
-            return
-        if user_id not in session.members:
-            await respond(interaction, "❌ Участник не найден!")
-            return
-        session.selections[interaction.user.id] = user_id
-        await respond(
-            interaction,
-            f"Выбран **{session.members[user_id]['name']}**. Нажмите ✅ Подтвердить или ❌ Отклонить.",
-        )
-
-    async def _reject_selected(self, interaction: discord.Interaction) -> None:
-        await self._set_approval(interaction, False)
-
-    async def _approve_selected(self, interaction: discord.Interaction) -> None:
-        await self._set_approval(interaction, True)
-
-    async def _set_approval(self, interaction: discord.Interaction, approved: bool) -> None:
-        session = self._current()
-        if session is None:
-            await respond(interaction, "❌ Сбор уже завершён!")
-            return
-        if interaction.user.id != session.author_id:
-            await respond(interaction, "❌ Только создатель сбора может подтверждать участников!")
-            return
-        user_id = session.selections.get(interaction.user.id)
-        if user_id is None or user_id not in session.members:
-            await respond(interaction, "❌ Выберите участника в списке!")
-            return
-        session.members[user_id]["approved"] = approved
-        name = session.members[user_id]["name"]
-        await respond(interaction, f"{'✅' if approved else '❌'} {name} {'подтверждён' if approved else 'отклонён'}!")
-        await update_vzp_message(session)
-
-
-async def update_vzp_message(session: VzpSession) -> None:
-    if session.finished:
-        return
-    channel = client.get_channel(session.channel_id)
-    if channel is None:
-        log(f"❌ Канал ВЗП не найден! ID: {session.channel_id}")
-        return
-    embed = build_vzp_embed(session)
-    view = VzpView(session) if not session.finished else None
-
-    if session.message_id:
-        try:
-            message = await channel.fetch_message(session.message_id)
-            await message.edit(content="@everyone", embed=embed, view=view)
-            return
-        except discord.HTTPException:
-            session.message_id = None
-
-    try:
-        message = await channel.send(content="@everyone", embed=embed, view=view)
-    except discord.HTTPException as exc:
-        log(f"❌ Не удалось отправить сообщение ВЗП: {exc}")
-        return
-    session.message_id = message.id
-
-
-async def create_vzp(interaction: discord.Interaction, *, kind: str, text: str, target: int) -> None:
-    global vzp_session
-    if interaction.channel_id not in VZP_CHANNELS:
-        await respond(interaction, "❌ Команда доступна только в каналах ВЗП!")
-        return
-    if not 1 <= target <= VZP_MAX_MEMBERS:
-        await respond(interaction, f"❌ Количество участников должно быть от 1 до {VZP_MAX_MEMBERS}!")
-        return
-    async with vzp_lock:
-        if vzp_session is not None and not vzp_session.finished:
-            await respond(interaction, "❌ Сбор на ВЗП уже идёт! Дождитесь его завершения.")
-            return
-        session = VzpSession(
-            generation=uuid.uuid4().hex,
-            channel_id=interaction.channel_id,
-            author_id=interaction.user.id,
-            text=text.strip() or "Сбор реакций на ВЗП!",
-            kind="attack" if kind == "attack" else "defense",
-            target=target,
-            started_at=now_utc(),
-        )
-        vzp_session = session
-
-    await update_vzp_message(session)
-    session.task = asyncio.create_task(vzp_timer(session))
-    await respond(
-        interaction,
-        f"✅ Сбор на ВЗП создан!\n**Тип:** {session.kind_label}\n"
-        f"**Текст:** {session.text}\n**Максимум участников:** {target}",
-    )
-
-
-async def vzp_timer(session: VzpSession) -> None:
-    try:
-        for at in VZP_REMINDERS:
-            delay = at - (now_utc() - session.started_at).total_seconds()
-            await asyncio.sleep(max(0.0, delay))
-            if session.finished or vzp_session is not session:
-                return
-            channel = client.get_channel(session.channel_id)
-            if channel is not None:
-                left = session.seconds_left()
-                try:
-                    await channel.send(
-                        f"@everyone\n⏰ **Скорее записывайтесь на ВЗП!**\n"
-                        f"Осталось: {left // 60} мин {left % 60} сек\n"
-                        f"Участников: {len(session.members)}/{session.target}"
-                    )
-                except discord.HTTPException as exc:
-                    log(f"⚠️ Напоминание ВЗП не отправлено: {exc}")
-        delay = VZP_DURATION - (now_utc() - session.started_at).total_seconds()
-        await asyncio.sleep(max(0.0, delay))
-        if session.finished or vzp_session is not session:
-            return
-        await finish_vzp(session, success=False)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        log(f"❌ Ошибка таймера ВЗП: {type(exc).__name__}: {exc}")
-
-
-async def finish_vzp(session: VzpSession, *, success: bool) -> None:
-    global vzp_session
-    if session.finished:
-        return
-    session.finished = True
-
-    task = session.task
-    if task is not None and task is not asyncio.current_task():
-        task.cancel()
-
-    channel = client.get_channel(session.channel_id)
-    if channel is not None:
-        if session.message_id:
-            try:
-                message = await channel.fetch_message(session.message_id)
-                await message.delete()
-            except discord.HTTPException:
-                pass
-
-        approved = [data["name"] for data in session.members.values() if data.get("approved") is True]
-        everyone = [data["name"] for data in session.members.values()]
-        if success:
-            embed = discord.Embed(
-                title=f"{session.kind_emoji} Сбор на ВЗП успешно завершён!",
-                description=f"**{session.text}**",
-                color=discord.Color.green(),
-            )
-            if approved:
-                going = clip_lines([f"• {name}" for name in approved])
-            elif everyone:
-                going = clip_lines([f"• {name} (без подтверждения)" for name in everyone])
-            else:
-                going = "🔴 Нет участников"
-            embed.add_field(name="👥 Идут в теру", value=going, inline=False)
-            embed.set_footer(text="Вперёд парни, принесите Дону победу!")
-        else:
-            embed = discord.Embed(
-                title=f"{session.kind_emoji} Сбор на ВЗП провалился!",
-                description=f"**{session.text}**\nНе набрано участников за 10 минут.",
-                color=discord.Color.red(),
-            )
-            embed.add_field(
-                name="📋 Список записавшихся",
-                value=clip_lines([f"• {name}" for name in everyone]) if everyone else "🔴 Никто не записался",
-                inline=False,
-            )
-            embed.set_footer(text="Попробуйте снова!")
-        try:
-            await channel.send(content="@everyone", embed=embed)
-        except discord.HTTPException as exc:
-            log(f"⚠️ Не удалось опубликовать итог ВЗП: {exc}")
-
-    if vzp_session is session:
-        vzp_session = None
+vzp_recruitment = VzpRecruitment(
+    client, VZP_CHANNEL_ID, BASE_DIR / "vzp_recruitment_state.json", log, guild_id=GUILD_ID,
+)
 
 
 def get_vzp_maps() -> list[dict[str, str]]:
@@ -1601,6 +1457,25 @@ async def notification_loop() -> None:
 # ---------------------------------------------------------------------------
 
 checker_started = False
+VZP_STATS_FILE = BASE_DIR / "vzp_capture_state.json"
+vzp_stats_task: asyncio.Task[None] | None = None
+
+
+def start_vzp_stats() -> None:
+    global vzp_stats_task
+    if not VZP_STATS_CHANNEL_ID or (vzp_stats_task is not None and not vzp_stats_task.done()):
+        return
+
+    try:
+        from vzp_stats import watch_vzp_captures
+    except ImportError as exc:
+        log(f"⚠️ Не запущена статистика ВЗП: установите зависимости из requirements.txt ({exc}).")
+        return
+
+    vzp_stats_task = asyncio.create_task(
+        watch_vzp_captures(client, VZP_STATS_CHANNEL_ID, VZP_STATS_FILE, log),
+        name="vzp-capture-stats",
+    )
 
 
 def guild_object() -> Optional[discord.Object]:
@@ -1625,10 +1500,8 @@ def print_startup_diagnostics() -> None:
     log(f"📁 Загружено машин: {len(cars_store.cars)}")
     if not GUILD_ID:
         log("⚠️ GUILD_ID не задан — команды будут глобальными (синхронизация может занять до часа).")
-    for channel_id in VZP_CHANNELS:
-        channel = client.get_channel(channel_id)
-        log(f"{'✅' if channel else '❌'} Канал ВЗП: {getattr(channel, 'name', channel_id)}")
     for channel_id, name in [
+        (VZP_CHANNEL_ID, "Сбор реакций на ВЗП"), (VZP_STATS_CHANNEL_ID, "Статистика ВЗП"),
         (GW_CHANNEL_ID, "GW"), (STREETWARS_CHANNEL_ID, "Street Wars"), (CHR_CHANNEL_ID, "Чёрный рынок"),
         (DROP_CHANNEL_ID, "ДРОП"), (VZH_CHANNEL_ID, "ВЗХ"), (CONTRACT_CHANNEL_ID, "Контракты"),
         (CAR_CHANNEL_ID, "Машины"), (LOG_CHANNEL_ID, "Логи"),
@@ -1645,13 +1518,22 @@ def print_startup_diagnostics() -> None:
 async def on_ready() -> None:
     global checker_started
     log(f"✅ Бот {client.user} готов к работе!")
+    start_vzp_stats()
 
     if checker_started:
         log("🔄 Переподключение — фоновые задачи уже запущены.")
+        await vzp_recruitment.initialize()
         return
     checker_started = True
 
     print_startup_diagnostics()
+    if VZP_CHANNEL_ID:
+        client.add_view(VzpStartView(vzp_recruitment))
+        asyncio.create_task(vzp_recruitment.initialize(), name="vzp-recruitment-initialize")
+    if CONTRACT_CHANNEL_ID:
+        client.add_view(ContractStartView())
+        await ensure_contract_panel()
+        asyncio.create_task(contract_cleanup_loop(), name="contract-channel-cleanup")
     await cars_store.restore_timers()
 
     if CAR_CHANNEL_ID:
@@ -1664,6 +1546,9 @@ async def on_ready() -> None:
 
 @client.event
 async def on_message(message: discord.Message) -> None:
+    if VZP_CHANNEL_ID and message.channel.id == VZP_CHANNEL_ID:
+        await vzp_recruitment.delete_extra(message)
+        return
     if message.author == client.user or message.author.bot:
         return
     if not CONTRACT_CHANNEL_ID or message.channel.id != CONTRACT_CHANNEL_ID:
@@ -1688,14 +1573,7 @@ def command(*, name: str, description: str):
 @command(name="contr", description="Создать новый контракт")
 @app_commands.describe(name="Название контракта")
 async def contr_command(interaction: discord.Interaction, name: str) -> None:
-    if interaction.channel_id != CONTRACT_CHANNEL_ID:
-        await respond(interaction, f"❌ Эта команда доступна только в канале <#{CONTRACT_CHANNEL_ID}>!")
-        return
-    contract_id = await create_contract(interaction.user, name)
-    if contract_id is None:
-        await respond(interaction, "❌ Не удалось создать контракт (проверьте канал и права бота).")
-        return
-    await respond(interaction, f"✅ Контракт **{name.strip()[:100]}** успешно создан!")
+    await create_contract_from_interaction(interaction, name)
 
 
 @contr_command.autocomplete("name")
@@ -1707,74 +1585,52 @@ async def contr_autocomplete(interaction: discord.Interaction, current: str) -> 
     ]
 
 
-class VzpTextModal(SafeModal):
-    def __init__(self, kind: str, channel_id: int):
-        super().__init__(title="Создать сбор на ВЗП")
-        self.kind = kind
-        self.channel_id = channel_id
-        self.vzp_text = TextInput(
-            label="Текст сбора",
-            placeholder="Введите текст для сбора",
-            default="Сбор реакций на ВЗП!",
-            required=True,
-            max_length=200,
-        )
-        self.add_item(self.vzp_text)
-        self.vzp_count = TextInput(
-            label=f"Максимум участников (1-{VZP_MAX_MEMBERS})",
-            placeholder="Например: 10",
-            default="10",
-            required=True,
-            max_length=2,
-        )
-        self.add_item(self.vzp_count)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if interaction.channel_id != self.channel_id:
-            await respond(interaction, "❌ Форма открыта в другом канале, создайте сбор заново.")
-            return
-        try:
-            count = int(self.vzp_count.value.strip())
-        except ValueError:
-            await respond(interaction, "❌ Введите целое число участников.")
-            return
-        await create_vzp(interaction, kind=self.kind, text=self.vzp_text.value, target=count)
-
-
-class VzpTypeView(SafeView):
-    def __init__(self, channel_id: int):
-        super().__init__(timeout=120)
-        self.channel_id = channel_id
-        attack = Button(label="⚔️ Атака", style=discord.ButtonStyle.danger, custom_id=f"vzp_type_attack_{channel_id}")
-        attack.callback = self._attack
-        self.add_item(attack)
-        defense = Button(label="🛡️ Защита", style=discord.ButtonStyle.primary, custom_id=f"vzp_type_defense_{channel_id}")
-        defense.callback = self._defense
-        self.add_item(defense)
-
-    async def _attack(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(VzpTextModal("attack", self.channel_id))
-
-    async def _defense(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(VzpTextModal("defense", self.channel_id))
-
-
-@command(name="vzpgo", description="Создать сбор на ВЗП")
+@command(name="vzpgo", description="Объявить сбор реакций на ВЗП (для High VZP и Dep.High VZP)")
+@app_commands.guild_only()
 async def vzpgo_command(interaction: discord.Interaction) -> None:
-    if interaction.channel_id not in VZP_CHANNELS:
-        mentions = " ".join(f"<#{channel_id}>" for channel_id in VZP_CHANNELS)
-        await respond(interaction, f"❌ Эта команда доступна только в каналах: {mentions}!")
+    await vzp_recruitment.start(interaction)
+
+
+vzp_stat_test_lock = asyncio.Lock()
+
+
+@command(name="vzp_stat_test", description="Отправить тестовую статистику последнего завершённого капта")
+@app_commands.guild_only()
+async def vzp_stat_test_command(interaction: discord.Interaction) -> None:
+    if not VZP_STATS_CHANNEL_ID:
+        await respond(interaction, "❌ Канал статистики ВЗП отключён.")
         return
-    if vzp_session is not None and not vzp_session.finished:
-        await respond(interaction, "❌ Сбор уже идёт! Дождитесь его завершения.")
+    if vzp_stat_test_lock.locked():
+        await respond(interaction, "⏳ Тест ВЗП уже выполняется. Попробуйте чуть позже.")
         return
-    embed = discord.Embed(
-        title="⚔️ Создание сбора на ВЗП",
-        description="**Выберите тип сбора:**\n⚔️ **Атака** — наступательные действия\n🛡️ **Защита** — оборонительные действия",
-        color=discord.Color.blue(),
-    )
-    embed.set_footer(text="Выберите тип, затем введите текст и количество участников")
-    await interaction.response.send_message(embed=embed, view=VzpTypeView(interaction.channel_id), ephemeral=True)
+    try:
+        from vzp_stats import BrowserError, VzpSiteError, send_latest_capture_test
+    except ImportError as exc:
+        log(f"⚠️ Тест ВЗП: не установлены зависимости: {exc}")
+        await respond(interaction, "❌ Не установлены зависимости для загрузки статистики ВЗП.")
+        return
+
+    async with vzp_stat_test_lock:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            message = await send_latest_capture_test(client, VZP_STATS_CHANNEL_ID, guild_id=interaction.guild_id)
+        except VzpSiteError as exc:
+            await respond(interaction, f"❌ Тест ВЗП не выполнен: {exc}.")
+            return
+        except (discord.Forbidden, discord.NotFound) as exc:
+            log(f"⚠️ Тест ВЗП: нет доступа к каналу {VZP_STATS_CHANNEL_ID}: {exc}")
+            await respond(interaction, f"❌ Проверьте, что бот может отправлять карточки в <#{VZP_STATS_CHANNEL_ID}>.")
+            return
+        except (BrowserError, asyncio.TimeoutError, OSError, ValueError, KeyError, TypeError,
+                discord.HTTPException) as exc:
+            log(f"⚠️ Тест ВЗП: {type(exc).__name__}: {exc}")
+            await respond(interaction, "❌ Не удалось загрузить или отправить статистику ВЗП. Попробуйте позже.")
+            return
+
+    if message is None:
+        await respond(interaction, "ℹ️ На сайте нет завершённых каптов со статистикой.")
+        return
+    await respond(interaction, f"✅ [Тестовое сообщение]({message.jump_url}) отправлено в <#{VZP_STATS_CHANNEL_ID}>.")
 
 
 @command(name="vzp_maps", description="Показать все карты VZP")
