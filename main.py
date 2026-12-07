@@ -22,6 +22,7 @@ import math
 import os
 import sys
 import uuid
+from collections import Counter
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -132,11 +133,12 @@ VZP_MAPS_CATEGORY_ID = 1523340894949081238
 VZP_MANAGER_ROLE_IDS = env_role_ids("VZP_MANAGER_ROLE_IDS")
 VZP_VOICE_CHANNEL_ID = env_int("VZP_VOICE_CHANNEL_ID", DEFAULT_VOICE_CHANNEL_ID)
 VZP_STATS_CHANNEL_ID = env_int("VZP_STATS_CHANNEL_ID", 1563215036233682975)
+VZP_CALL_CHANNEL_ID = env_int("VZP_CALL_CHANNEL_ID", 1563579953398948012)
 COLLECTION_CHANNELS = (VZP_CHANNEL_ID, CONTRACT_CHANNEL_ID)
 for collection_id in COLLECTION_CHANNELS:
     if collection_id and (COLLECTION_CHANNELS.count(collection_id) > 1
-                          or collection_id in (VZP_STATS_CHANNEL_ID, CAR_CHANNEL_ID)):
-        raise SystemExit("❌ Для сборов ВЗП, контрактов, статистики и машин укажите разные каналы.")
+                          or collection_id in (VZP_STATS_CHANNEL_ID, VZP_CALL_CHANNEL_ID, CAR_CHANNEL_ID)):
+        raise SystemExit("❌ Для сборов ВЗП, контрактов, статистики, колов и машин укажите разные каналы.")
 
 
 def log(message: str) -> None:
@@ -1254,15 +1256,52 @@ vzp_recruitment = VzpRecruitment(
 )
 
 
+VZP_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+VZP_CALL_SIDES = {"atk": "Атака", "def": "Деф"}
+VZP_BUTTONS_PER_MESSAGE = 25
+
+
+def _vzp_images(folder: Path) -> list[Path]:
+    try:
+        if folder.is_dir():
+            return sorted(
+                (path for path in folder.iterdir() if path.suffix.lower() in VZP_IMAGE_SUFFIXES and path.is_file()),
+                key=lambda path: (path.name.casefold(), path.name),
+            )
+    except OSError as exc:
+        log(f"❌ Не удалось прочитать папку {folder}: {exc}")
+    return []
+
+
 def get_vzp_maps() -> list[dict[str, str]]:
-    folder = BASE_DIR / "vzp_maps"
-    if not folder.is_dir():
+    return [{"name": path.stem, "path": str(path)} for path in _vzp_images(BASE_DIR / "vzp_maps")]
+
+
+def get_vzp_calls(side: str) -> list[tuple[str, Path]]:
+    if side not in VZP_CALL_SIDES:
         return []
-    maps: list[dict[str, str]] = []
-    for path in sorted(folder.iterdir()):
-        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
-            maps.append({"name": path.stem, "path": str(path)})
-    return maps
+    paths = _vzp_images(BASE_DIR / "vzp_maps" / side)
+    names = Counter(path.stem.casefold() for path in paths)
+    return [(path.name if names[path.stem.casefold()] > 1 else path.stem, path) for path in paths]
+
+
+async def _send_vzp_image(interaction: discord.Interaction, file_path: Path, *, attachment_id: str | None,
+                          title: str, footer: str, error_message: str, ephemeral: bool) -> None:
+    # Подтверждаем клик до отправки изображения, которое весит несколько МБ.
+    await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+    suffix = file_path.suffix.lower() or ".png"
+    filename = f"{attachment_id}{suffix}"
+    try:
+        data = file_path.read_bytes()
+    except OSError as exc:
+        log(f"❌ Не удалось прочитать изображение {file_path.name}: {exc}")
+        await interaction.edit_original_response(content=error_message)
+        return
+    file = discord.File(fp=io.BytesIO(data), filename=filename)
+    embed = discord.Embed(title=short_name(title, 256), color=discord.Color.blue())
+    embed.set_image(url=f"attachment://{filename}")
+    embed.set_footer(text=footer)
+    await interaction.edit_original_response(embed=embed, attachments=[file])
 
 
 class VzpMapButton(Button):
@@ -1273,26 +1312,69 @@ class VzpMapButton(Button):
         self.file_path = Path(file_path)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        suffix = self.file_path.suffix.lower() or ".png"
-        filename = f"vzp_map_{stable_id(self.file_path)}{suffix}"
-        try:
-            data = self.file_path.read_bytes()
-        except OSError as exc:
-            log(f"❌ Не удалось прочитать карту {self.map_name}: {exc}")
-            await respond(interaction, f"❌ Не удалось загрузить карту {self.map_name}")
-            return
-        file = discord.File(fp=io.BytesIO(data), filename=filename)
-        embed = discord.Embed(title=f"🗺️ Карта: {self.map_name}", color=discord.Color.blue())
-        embed.set_image(url=f"attachment://{filename}")
-        embed.set_footer(text="VZP Карта")
-        await interaction.response.send_message(embed=embed, file=file, ephemeral=True)
+        await _send_vzp_image(
+            interaction, self.file_path, attachment_id=self.custom_id, title=f"🗺️ Карта: {self.map_name}",
+            footer="VZP Карта", error_message=f"❌ Не удалось загрузить карту {self.map_name}.", ephemeral=True,
+        )
 
 
 class VzpMapsView(SafeView):
     def __init__(self, maps: list[dict[str, str]]):
         super().__init__(timeout=None)
-        for index, item in enumerate(maps[:25]):
+        for index, item in enumerate(maps[:VZP_BUTTONS_PER_MESSAGE]):
             self.add_item(VzpMapButton(item["name"], item["path"], row=index // 5))
+
+
+async def _vzp_call_channel_allowed(interaction: discord.Interaction) -> bool:
+    if not VZP_CALL_CHANNEL_ID:
+        await respond(interaction, "❌ Канал колов ВЗП отключён.")
+        return False
+    if interaction.channel_id != VZP_CALL_CHANNEL_ID:
+        await respond(interaction, f"❌ Используйте колы ВЗП в канале <#{VZP_CALL_CHANNEL_ID}>.")
+        return False
+    return True
+
+
+class VzpCallButton(Button):
+    def __init__(self, side: str, file_path: Path, *, label: str, row: int = 0):
+        style = discord.ButtonStyle.danger if side == "atk" else discord.ButtonStyle.primary
+        super().__init__(label=short_name(label, 80), style=style,
+                         custom_id=f"vzp_call_{side}_{stable_id(file_path.name)}", row=row)
+        self.side = side
+        self.file_path = file_path
+        self.call_name = label
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not await _vzp_call_channel_allowed(interaction):
+            return
+        title = f"📣 Кол ВЗП — {VZP_CALL_SIDES[self.side]}: {self.call_name}"
+        await _send_vzp_image(
+            interaction, self.file_path, attachment_id=self.custom_id, title=title, footer="Колы ВЗП",
+            error_message=f"❌ Не удалось загрузить кол «{self.call_name}».", ephemeral=False,
+        )
+
+
+class VzpCallsView(SafeView):
+    def __init__(self, side: str, calls: list[tuple[str, Path]]):
+        super().__init__(timeout=None)
+        for index, (label, path) in enumerate(calls):
+            self.add_item(VzpCallButton(side, path, label=label, row=index // 5))
+
+
+def _vzp_call_pages() -> Iterable[tuple[str, int, int, list[tuple[str, Path]]]]:
+    limit = VZP_BUTTONS_PER_MESSAGE
+    for side in VZP_CALL_SIDES:
+        calls = get_vzp_calls(side)
+        total = (len(calls) + limit - 1) // limit
+        for start in range(0, len(calls), limit):
+            yield side, start // limit + 1, total, calls[start:start + limit]
+
+
+def register_vzp_call_views() -> None:
+    if VZP_CALL_CHANNEL_ID:
+        # Discord сохраняет ID кнопок в сообщениях; после перезапуска восстанавливаем обработчики.
+        for side, _, _, calls in _vzp_call_pages():
+            client.add_view(VzpCallsView(side, calls))
 
 
 # ---------------------------------------------------------------------------
@@ -1570,6 +1652,7 @@ def print_startup_diagnostics() -> None:
         log("⚠️ GUILD_ID не задан — команды будут глобальными (синхронизация может занять до часа).")
     for channel_id, name in [
         (VZP_CHANNEL_ID, "Сбор реакций на ВЗП"), (VZP_STATS_CHANNEL_ID, "Статистика ВЗП"),
+        (VZP_CALL_CHANNEL_ID, "Колы ВЗП"),
         (GW_CHANNEL_ID, "GW"), (STREETWARS_CHANNEL_ID, "Street Wars"), (CHR_CHANNEL_ID, "Чёрный рынок"),
         (DROP_CHANNEL_ID, "ДРОП"), (VZH_CHANNEL_ID, "ВЗХ"), (CONTRACT_CHANNEL_ID, "Контракты"),
         (CAR_CHANNEL_ID, "Машины"), (LOG_CHANNEL_ID, "Логи"),
@@ -1595,6 +1678,7 @@ async def on_ready() -> None:
         return
     checker_started = True
 
+    register_vzp_call_views()
     print_startup_diagnostics()
     if CONTRACT_CHANNEL_ID:
         client.add_view(ContractStartView())
@@ -1778,6 +1862,27 @@ async def vzp_maps_command(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(
         embed=embed, view=VzpMapsView(maps), ephemeral=interaction.channel_id in COLLECTION_CHANNELS,
     )
+
+
+@command(name="vzp_call", description="Показать заготовки колов ВЗП на атаку и деф")
+@app_commands.guild_only()
+async def vzp_call_command(interaction: discord.Interaction) -> None:
+    if not await _vzp_call_channel_allowed(interaction):
+        return
+    pages = list(_vzp_call_pages())
+    if not pages:
+        await respond(interaction, "❌ Заготовки колов не найдены в `vzp_maps/atk` и `vzp_maps/def`.")
+        return
+    for index, (side, page, total, calls) in enumerate(pages):
+        title = f"📣 Колы ВЗП — {VZP_CALL_SIDES[side]}"
+        if total > 1:
+            title += f" ({page}/{total})"
+        embed = discord.Embed(
+            title=title, description="Нажмите на кнопку, чтобы отправить картинку в этот чат.",
+            color=discord.Color.red() if side == "atk" else discord.Color.blue(),
+        )
+        send = interaction.response.send_message if index == 0 else interaction.followup.send
+        await send(embed=embed, view=VzpCallsView(side, calls), ephemeral=False)
 
 
 def notify_toggle_command(name: str, description: str, data: dict[str, Any], *, enable: bool,

@@ -266,6 +266,40 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(reply["embed"].title, "🗺️ Карты VZP")
                     self.assertEqual([button.label for button in reply["view"].children], ["Порт"])
 
+    async def test_vzp_maps_button_uploads_selected_map_in_private_reply(self):
+        data = b"\x89PNG\r\n\x1a\nmap fixture"
+        interaction = mock.Mock()
+        interaction.response.defer = mock.AsyncMock()
+        interaction.edit_original_response = mock.AsyncMock()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Порт Баз.PNG"
+            path.write_bytes(data)
+            view = bot.VzpMapsView([{"name": path.stem, "path": str(path)}])
+            button = view.children[0]
+            await button.callback(interaction)
+
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        interaction.edit_original_response.assert_awaited_once()
+        payload = interaction.edit_original_response.await_args.kwargs
+        file, = payload["attachments"]
+        try:
+            self.assertEqual(payload["embed"].title, "🗺️ Карта: Порт Баз")
+            self.assertEqual(file.filename, f"{button.custom_id}.png")
+            self.assertEqual(payload["embed"].image.url, f"attachment://{file.filename}")
+            self.assertEqual(file.fp.read(), data)
+        finally:
+            file.close()
+
+    async def test_vzp_maps_button_reports_missing_file_in_private_reply(self):
+        interaction = mock.Mock()
+        interaction.response.defer = mock.AsyncMock()
+        interaction.edit_original_response = mock.AsyncMock()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(bot, "log"):
+            path = Path(directory) / "Порт.png"
+            await bot.VzpMapButton("Порт", str(path)).callback(interaction)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        interaction.edit_original_response.assert_awaited_once_with(content="❌ Не удалось загрузить карту Порт.")
+
     async def test_vzp_maps_redirects_other_categories(self):
         channel = mock.Mock(spec=bot.discord.TextChannel, id=27, category_id=999)
         interaction = mock.Mock(guild_id=123, channel_id=channel.id, channel=channel)
@@ -297,12 +331,14 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         first = None
         watch = mock.AsyncMock(side_effect=worker)
         start_best = mock.Mock()
+        register_calls = mock.Mock(side_effect=lambda: self.assertTrue(bot.checker_started))
         with (
             mock.patch.multiple(
                 bot, checker_started=False, vzp_panel_task=None, VZP_CHANNEL_ID=self.channel.id,
                 CONTRACT_CHANNEL_ID=0, CAR_CHANNEL_ID=0, start_vzp_stats=mock.Mock(), start_vzp_best=start_best,
-                print_startup_diagnostics=mock.Mock(), log=mock.Mock(), sync_commands=mock.AsyncMock(),
-                notification_loop=mock.AsyncMock(), send_log=mock.AsyncMock(),
+                register_vzp_call_views=register_calls, print_startup_diagnostics=mock.Mock(),
+                log=mock.Mock(), sync_commands=mock.AsyncMock(), notification_loop=mock.AsyncMock(),
+                send_log=mock.AsyncMock(),
             ),
             mock.patch.object(bot.client, "add_view") as add_view,
             mock.patch.object(bot.cars_store, "restore_timers", new_callable=mock.AsyncMock),
@@ -320,6 +356,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 stop.set()
                 if first is not None:
                     await first
+        register_calls.assert_called_once_with()
         watch.assert_awaited_once_with()
         add_view.assert_called_once()
         self.assertIsInstance(add_view.call_args.args[0], bot.VzpStartView)
@@ -511,6 +548,210 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             stop.set()
             await first
             watch.assert_awaited_once_with(bot.client, channel_id, bot.VZP_STATS_FILE, bot.log, session=bot_site_session)
+
+
+class VzpCallTests(unittest.IsolatedAsyncioTestCase):
+    channel_id = 1563579953398948012
+
+    def interaction(self, *, channel_id=None, **kwargs):
+        interaction = mock.Mock(guild_id=123, channel_id=self.channel_id if channel_id is None else channel_id, **kwargs)
+        interaction.response.is_done.return_value = False
+
+        async def mark_done(*args, **kwargs):
+            interaction.response.is_done.return_value = True
+
+        interaction.response.send_message = mock.AsyncMock(side_effect=mark_done)
+        interaction.response.defer = mock.AsyncMock(side_effect=mark_done)
+        interaction.response.edit_message = mock.AsyncMock()
+        interaction.followup.send = mock.AsyncMock()
+        interaction.edit_original_response = mock.AsyncMock()
+        return interaction
+
+    @staticmethod
+    def sample_calls(atk, defense):
+        return {
+            side: [(f"{side} {i:02d}", Path(side) / f"Схема{i:02d}.PNG") for i in range(1, count + 1)]
+            for side, count in (("atk", atk), ("def", defense))
+        }
+
+    @staticmethod
+    def expected_pages(calls):
+        return [(side, entries[start:start + 25])
+                for side, entries in calls.items() for start in range(0, len(entries), 25)]
+
+    def assert_call_view(self, view, side, entries):
+        self.assertIsInstance(view, bot.VzpCallsView)
+        self.assertIsNone(view.timeout)
+        self.assertTrue(view.is_persistent())
+        self.assertLessEqual(len(rows_of(view)), 5)
+        self.assertTrue(all(count <= 5 for count in rows_of(view)))
+        self.assertEqual([button.label for button in view.children], [label for label, _ in entries])
+        self.assertEqual([(button.side, button.file_path) for button in view.children],
+                         [(side, path) for _, path in entries])
+
+    def test_get_vzp_calls_filters_files_and_preserves_duplicate_stems_per_side(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attack = root / "vzp_maps" / "atk"
+            defense = root / "vzp_maps" / "def"
+            attack.mkdir(parents=True)
+            defense.mkdir()
+            for folder, names in (
+                (attack, ("Байкерка1.JPG", "Байкерка1.png", "Завод.PnG", "Список.txt")),
+                (defense, ("Байкерка1.png", "Парковка.JpG")),
+            ):
+                for name in names:
+                    (folder / name).write_bytes(b"test fixture")
+            (attack / "Подпапка.PNG").mkdir()
+            (attack / "Подпапка.PNG" / "Скрытая.jpg").write_bytes(b"test fixture")
+            (root / "vzp_maps" / "Общая карта.png").write_bytes(b"test fixture")
+            with mock.patch.object(bot, "BASE_DIR", root):
+                attack_calls = bot.get_vzp_calls("atk")
+                defense_calls = bot.get_vzp_calls("def")
+
+        self.assertCountEqual(attack_calls, [
+            ("Байкерка1.JPG", attack / "Байкерка1.JPG"),
+            ("Байкерка1.png", attack / "Байкерка1.png"),
+            ("Завод", attack / "Завод.PnG"),
+        ])
+        self.assertCountEqual(defense_calls, [
+            ("Байкерка1", defense / "Байкерка1.png"), ("Парковка", defense / "Парковка.JpG"),
+        ])
+
+    async def test_command_publishes_separate_public_menus_and_paginates_at_twenty_five(self):
+        command = bot.vzp_call_command
+        self.assertEqual(command.name, "vzp_call")
+        self.assertTrue(command.guild_only)
+        if "VZP_CALL_CHANNEL_ID" not in os.environ:
+            self.assertEqual(bot.VZP_CALL_CHANNEL_ID, self.channel_id)
+        for attacks, defenses in ((16, 18), (27, 26)):
+            with self.subTest(attacks=attacks, defenses=defenses):
+                calls = self.sample_calls(attacks, defenses)
+                pages = self.expected_pages(calls)
+                interaction = self.interaction()
+
+                async def followup(*args, **kwargs):
+                    interaction.response.send_message.assert_awaited_once()
+
+                interaction.followup.send.side_effect = followup
+                with (
+                    mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id),
+                    mock.patch.object(bot, "get_vzp_calls", side_effect=calls.__getitem__),
+                ):
+                    await command.callback(interaction)
+
+                interaction.response.send_message.assert_awaited_once()
+                self.assertEqual(interaction.followup.send.await_count, len(pages) - 1)
+                menus = [interaction.response.send_message.await_args, *interaction.followup.send.await_args_list]
+                ids = []
+                for (side, entries), menu in zip(pages, menus):
+                    self.assertIs(menu.kwargs.get("ephemeral"), False)
+                    heading = menu.kwargs.get("content", menu.args[0] if menu.args else "")
+                    if embed := menu.kwargs.get("embed"):
+                        heading = embed.title
+                    self.assertIn("Атака" if side == "atk" else "Деф", heading)
+                    view = menu.kwargs["view"]
+                    self.assert_call_view(view, side, entries)
+                    ids.extend(button.custom_id for button in view.children)
+                self.assertEqual(len(ids), attacks + defenses)
+                self.assertEqual(len(set(ids)), len(ids))
+
+    async def test_command_and_old_buttons_reject_wrong_channel_even_in_thread_and_zero_disables(self):
+        thread = mock.Mock(spec=bot.discord.Thread, id=self.channel_id + 1, parent_id=self.channel_id)
+        button = bot.VzpCallButton("atk", Path("unused.png"), label="Устаревшее меню")
+        actions = (bot.vzp_call_command.callback, button.callback)
+        with mock.patch.object(bot, "get_vzp_calls") as load:
+            for action in actions:
+                for configured, channel in ((self.channel_id, thread), (0, mock.Mock(id=self.channel_id))):
+                    with self.subTest(action=action.__name__, channel=channel.id, enabled=bool(configured)):
+                        interaction = self.interaction(channel_id=channel.id, channel=channel)
+                        with mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", configured):
+                            await action(interaction)
+                        interaction.response.send_message.assert_awaited_once()
+                        reply = interaction.response.send_message.await_args
+                        self.assertIs(reply.kwargs.get("ephemeral"), True)
+                        self.assertIsNone(reply.kwargs.get("view"))
+                        if configured:
+                            self.assertIn(f"<#{self.channel_id}>", reply.args[0])
+                        interaction.response.defer.assert_not_awaited()
+                        interaction.followup.send.assert_not_awaited()
+                        interaction.edit_original_response.assert_not_awaited()
+        load.assert_not_called()
+
+    async def test_empty_call_folders_send_private_notice_without_menus(self):
+        interaction = self.interaction()
+        with (
+            mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id),
+            mock.patch.object(bot, "get_vzp_calls", return_value=[]),
+        ):
+            await bot.vzp_call_command.callback(interaction)
+        interaction.response.send_message.assert_awaited_once()
+        self.assertIs(interaction.response.send_message.await_args.kwargs.get("ephemeral"), True)
+        self.assertIsNone(interaction.response.send_message.await_args.kwargs.get("view"))
+        interaction.followup.send.assert_not_awaited()
+
+    async def test_call_button_uploads_public_attachment_without_editing_menu(self):
+        data = b"\xff\xd8\xffcall fixture\xff\xd9"
+        menu = FakeMessage()
+        interaction = self.interaction(message=menu)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Байкерка1.JPG"
+            path.write_bytes(data)
+            view = bot.VzpCallsView("def", [(path.stem, path)])
+            menu.components = view.to_components()
+            button, = view.children
+            with mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id):
+                await button.callback(interaction)
+
+            interaction.response.defer.assert_awaited_once_with(ephemeral=False, thinking=True)
+            interaction.edit_original_response.assert_awaited_once()
+            payload = interaction.edit_original_response.await_args.kwargs
+            file, = payload["attachments"]
+            try:
+                embed = payload["embed"]
+                self.assertIsInstance(file, bot.discord.File)
+                self.assertIn("Деф", embed.title)
+                self.assertIn(path.stem, embed.title)
+                self.assertTrue(file.filename.endswith(".jpg"))
+                self.assertEqual(embed.image.url, f"attachment://{file.filename}")
+                self.assertEqual(file.fp.read(), data)
+            finally:
+                file.close()
+        self.assertEqual(menu.edits, [])
+        self.assertEqual(menu.components, view.to_components())
+        self.assertFalse(menu.deleted)
+        interaction.response.edit_message.assert_not_awaited()
+        interaction.followup.send.assert_not_awaited()
+
+    async def test_call_button_id_depends_on_side_and_filename_not_label_or_row(self):
+        label = "Байкерка1"
+        path = Path("before") / "Байкерка1.JPG"
+        first = bot.VzpCallButton("atk", path, label=label, row=0)
+        restarted = bot.VzpCallButton("atk", Path("after") / path.name, label="Новое имя", row=4)
+        same_stem = bot.VzpCallButton("atk", path.with_suffix(".png"), label=label)
+        other_side = bot.VzpCallButton("def", path, label=label)
+        self.assertEqual(first.custom_id, restarted.custom_id)
+        self.assertEqual(len({first.custom_id, same_stem.custom_id, other_side.custom_id}), 3)
+
+    async def test_register_vzp_call_views_adds_persistent_view_for_each_page(self):
+        calls = self.sample_calls(27, 26)
+        pages = self.expected_pages(calls)
+        with (
+            mock.patch.object(bot, "get_vzp_calls", side_effect=calls.__getitem__),
+            mock.patch.object(bot.client, "add_view") as register,
+        ):
+            with mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", 0):
+                bot.register_vzp_call_views()
+                register.assert_not_called()
+            with mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id):
+                bot.register_vzp_call_views()
+
+        self.assertEqual(register.call_count, len(pages))
+        for (side, entries), registration in zip(pages, register.call_args_list):
+            view = registration.args[0]
+            self.assert_call_view(view, side, entries)
+            recreated = bot.VzpCallsView(side, entries)
+            self.assertEqual([item.custom_id for item in view.children], [item.custom_id for item in recreated.children])
 
 
 class ContractCleanupTests(unittest.IsolatedAsyncioTestCase):
