@@ -13,7 +13,7 @@ import vzp_stats as stats
 
 
 def match(capture_id, winner=False):
-    return {"eventId": capture_id, "isAttackerWin": winner}
+    return {"eventId": capture_id, "completed": type(winner) is bool, "isAttackerWin": winner}
 
 
 def player(name, kills, shots, damage, hit, hs):
@@ -32,6 +32,76 @@ def detail(capture_id):
                       player("Grisha_Decepticonov", 0, 0, 0, 0, 0)],
         "defenders": [player("Lesha_Krug", 2, 152, 313, 27, 6.6)],
     }
+
+
+class VzpPageTests(unittest.TestCase):
+    def test_history_selects_finished_cards_in_site_order_and_deduplicates(self):
+        ongoing, latest, previous = (str(uuid4()) for _ in range(3))
+        snapshot = {"cards": [
+            {"href": f"/vzp/{ongoing}", "text": "14:27\nАТАКА\nидёт\nЗАЩИТА"},
+            {"href": f"/vzp/{latest}", "text": "21:19\nАТАКА\nVS\n3 мин\nЗАЩИТА"},
+            {"href": f"/vzp/{previous}", "text": "20:56\nАТАКА\nVS\n2 мин\nЗАЩИТА"},
+            {"href": f"/vzp/{latest}", "text": "21:19\nАТАКА\nVS\n3 мин\nЗАЩИТА"},
+        ]}
+        self.assertEqual(stats._completed_ids(stats._history_from_page(snapshot)), [latest, previous])
+        with self.assertRaises(stats.VzpSiteError):
+            stats._history_from_page({"cards": [], "text": "Загрузка"})
+        self.assertEqual(stats._history_from_page({"cards": [], "text": "История каптов\nНет каптов"}), [])
+
+    def test_public_capture_uses_visible_time_score_and_players(self):
+        capture_id = str(uuid4())
+        columns = ["Игрок", "K", "D", "Урон", "HIT%", "HS%"]
+        snapshot = {
+            "title": "Ресторан KOI",
+            "text": ("Downtown\nРесторан KOI\n6 декабря 2026 г. в 21:19 МСК\n"
+                     "Длительность: 3 мин\nФормат: до 8 на 8\nAT\nКоманда A\nАТАКА · 8 ИГРОКОВ\n"
+                     "1\nУБИЙСТВА\n1\u00a0140\nУРОН\n16.2%\nHIT%\n6.4%\nHS%\n"
+                     "1\n:\n8\nПОБЕДА ЗАЩИТЫ\nсчёт по убийствам\nCS\nClan Soprano\nЗАЩИТА · 8 ИГРОКОВ\n"
+                     "8\nУБИЙСТВА\n1\u00a0772\nУРОН\n21.5%\nHIT%\n11.9%\nHS%\nСоставы\nЛента убийств"),
+            "tables": [
+                {"columns": columns, "rows": [["Боец 1", "1", "1", "210", "—", "—"]]},
+                {"columns": columns, "rows": [["Боец 2", "2", "0", "294", "19%", "7.9%"]]},
+            ],
+        }
+        event = stats._capture_from_page(capture_id, snapshot)
+        self.assertFalse(event["isAttackerWin"])
+        self.assertEqual(event["winnerName"], "Clan Soprano")
+        self.assertEqual(event["attackerStats"]["damage"], "1\u00a0140")
+        embed, attachment = stats.capture_post(event)
+        self.assertIsNone(attachment)
+        self.assertEqual(embed.url, f"{stats.SITE_URL}/vzp/{capture_id}")
+        self.assertIn("6 декабря 2026 г. в 21:19 МСК", embed.description)
+        self.assertIn("Длительность: 3 мин", embed.description)
+        self.assertIn("Формат: до 8 на 8", embed.description)
+        self.assertIn("ИГРОК K D DMG HIT% HS%", " ".join(embed.description.split()))
+        self.assertIn("Боец 2 2 0 294 19% 7.9%", " ".join(embed.description.split()))
+        self.assertNotIn("SHOTS", embed.description)
+
+        snapshot["text"] = snapshot["text"].replace("ПОБЕДА ЗАЩИТЫ", "В ПРОЦЕССЕ")
+        self.assertIsNone(stats._capture_from_page(capture_id, snapshot)["isAttackerWin"])
+
+
+class VzpNavigationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_history_opens_new_family_page_and_waits_for_section(self):
+        page = Mock(url=f"{stats.SITE_URL}/families/{stats.FAMILY_ID}")
+        page.goto = AsyncMock(return_value=SimpleNamespace(ok=True, status=200))
+        heading = page.get_by_role.return_value
+        heading.evaluate = AsyncMock(return_value={"cards": [], "text": "Нет каптов"})
+        site = stats.VzpSite(Mock())
+        with patch.object(site, "_get_page", AsyncMock(return_value=page)):
+            self.assertEqual(await site.history(), [])
+        page.goto.assert_awaited_once_with(page.url, wait_until="commit", timeout=24000)
+        page.get_by_role.assert_called_once_with("heading", name="История каптов", exact=True)
+        heading.evaluate.assert_awaited_once()
+
+    async def test_history_reports_an_http_failure_before_parsing(self):
+        page = Mock()
+        page.goto = AsyncMock(return_value=SimpleNamespace(ok=False, status=404))
+        site = stats.VzpSite(Mock())
+        with patch.object(site, "_get_page", AsyncMock(return_value=page)):
+            with self.assertRaisesRegex(stats.VzpSiteError, "404.*families/112217"):
+                await site.history()
+        page.get_by_role.assert_not_called()
 
 
 class CapturePostTests(unittest.TestCase):

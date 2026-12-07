@@ -1627,6 +1627,7 @@ async def vzp_stat_test_command(interaction: discord.Interaction) -> None:
         try:
             message = await send_latest_capture_test(client, VZP_STATS_CHANNEL_ID, guild_id=interaction.guild_id)
         except VzpSiteError as exc:
+            log(f"⚠️ Тест ВЗП: {exc}")
             await respond(interaction, f"❌ Тест ВЗП не выполнен: {exc}.")
             return
         except (discord.Forbidden, discord.NotFound) as exc:
