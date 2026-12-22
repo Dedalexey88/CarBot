@@ -359,12 +359,18 @@ class VzpNavigationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CaptureMvpTests(unittest.TestCase):
-    def test_mvp_prioritizes_damage_then_kills_then_site_order(self):
-        more_kills = player("More_Kills", 100, 0, 1233, 0, 0)
-        tied_damage = player("Tied_Damage", 11, 0, 1234, 0, 0)
-        first = player("First_MVP", 12, 0, 1234, 0, 0)
-        second = player("Second_MVP", 12, 0, 1234, 0, 0)
-        mvp = stats._capture_mvp({"attackers": [more_kills, tied_damage], "defenders": [first, second]})
+    def test_mvp_prioritizes_damage_then_kills_deaths_hit_hs_then_site_order(self):
+        more_kills = player("More_Kills", 100, 0, 1233, 50, 50)
+        tied_damage = player("Tied_Damage", 11, 0, 1234, 50, 50)
+        died = {**player("Died", 12, 0, 1234, 50, 50), "deaths": 1}
+        low_hit = {**player("Low_Hit", 12, 0, 1234, "20%", "50%"), "deaths": 0}
+        low_hs = {**player("Low_HS", 12, 0, 1234, "25.5%", "10%"), "deaths": 0}
+        first = {**player("First_MVP", 12, 0, 1234, "25.5%", "12.5%"), "deaths": 0}
+        second = {**player("Second_MVP", 12, 0, 1234, "25.5%", "12.5%"), "deaths": 0}
+        mvp = stats._capture_mvp({
+            "attackers": [more_kills, tied_damage, died, low_hit, low_hs],
+            "defenders": [first, second],
+        })
         self.assertIs(mvp.player, first)
         self.assertEqual((mvp.kills, mvp.damage), (12, 1234))
         with self.assertRaises(AttributeError):
@@ -420,6 +426,26 @@ class CapturePostTests(unittest.TestCase):
         self.assertIn("Timur_Decepticonez 0 63 97 22.2% 3.2%", plain)
         self.assertIn("Grisha_Decepticonov 0 0 0 0% 0%", plain)
         self.assertIn("Lesha_Krug 2 152 313 27% 6.6%", plain)
+
+    def test_rosters_sort_by_deaths_hit_and_hs_on_equal_damage_and_kills(self):
+        event = detail(str(uuid4()))
+        event["playedAt"] = PLAYED_AT
+        event["attackers"] = [
+            {"charName": "Died_HighPct", "kills": "2", "deaths": "1", "damage": "500", "hitPercent": "50%", "hsPercent": "50%"},
+            {"charName": "Alive_LowHit", "kills": "2", "deaths": "0", "damage": "500", "hitPercent": "20%", "hsPercent": "90%"},
+            {"charName": "Alive_HighHit_LowHS", "kills": "2", "deaths": "0", "damage": "500", "hitPercent": "30.5%", "hsPercent": "10%"},
+            {"charName": "Alive_Best", "kills": "2", "deaths": "0", "damage": "500", "hitPercent": "30.5%", "hsPercent": "15.2%"},
+            {"charName": "Unknown_Deaths", "kills": "2", "deaths": "—", "damage": "500", "hitPercent": "99%", "hsPercent": "99%"},
+        ]
+        event["defenders"] = []
+        embed, attachment = stats.capture_post(event)
+        self.assertIsNone(attachment)
+        tables = [block.splitlines() for block in re.findall(r"```ansi\n(.*?)\n```", strip_ansi(embed.description), re.DOTALL)]
+        ordered = [row.split()[0] for row in tables[0][3:]]
+        self.assertEqual(ordered, [
+            "Alive_Best", "Alive_HighHit_LowHS", "Alive_LowHit", "Died_HighPct", "Unknown_Deaths",
+        ])
+        self.assertEqual(colored_names(embed.description, MVP_NAME_COLOR), ["Alive_Best"])
 
     def test_both_rosters_sort_damage_then_kills_then_site_order_without_editing_event(self):
         event = detail(str(uuid4()))

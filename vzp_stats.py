@@ -462,21 +462,53 @@ def _metric_count(value: Any) -> int | None:
     return None
 
 
-def _damage_rank(player: dict[str, Any]) -> tuple[int, int]:
-    damage, kills = _metric_count(player.get("damage")), _metric_count(player.get("kills"))
-    # Неизвестное значение должно идти после любого известного, включая ноль.
-    return (damage if damage is not None else -1, kills if kills is not None else -1)
+def _metric_percent(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value >= 0 else None
+    if isinstance(value, str):
+        cleaned = "".join(value.split()).removesuffix("%").replace(",", ".")
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", cleaned):
+            return float(cleaned)
+    return None
+
+
+def _player_rank(player: dict[str, Any]) -> tuple[int, int, tuple[int, int], float, float]:
+    """Порядок сравнения игроков: урон -> убийства -> смерти (меньше лучше) -> HIT% -> HS%."""
+    damage = _metric_count(player.get("damage"))
+    kills = _metric_count(player.get("kills"))
+    deaths = _metric_count(player.get("deaths"))
+    hit_pct = _metric_percent(player.get("hitPercent"))
+    hs_pct = _metric_percent(player.get("hsPercent"))
+    # Неизвестное значение всегда хуже любого известного (включая 0).
+    # Для смертей 0 (не умер) лучше, чем 1, 2 и т.д.
+    deaths_rank = (1, -deaths) if deaths is not None else (0, 0)
+    return (
+        damage if damage is not None else -1,
+        kills if kills is not None else -1,
+        deaths_rank,
+        hit_pct if hit_pct is not None else -1.0,
+        hs_pct if hs_pct is not None else -1.0,
+    )
+
+
+def _damage_rank(player: dict[str, Any]) -> tuple[int, int, tuple[int, int], float, float]:
+    return _player_rank(player)
 
 
 def _capture_mvp(event: dict[str, Any]) -> _CaptureMvp | None:
     winner = None
+    winner_rank = None
     for side in ("attackers", "defenders"):
         for player in event.get(side, []):
-            damage, kills = _damage_rank(player)
+            rank = _player_rank(player)
+            damage, kills = rank[0], rank[1]
             if damage < 0 or kills < 0 or not (kills or damage) or _name(player.get("charName")) == "—":
                 continue
-            if winner is None or (damage, kills) > (winner.damage, winner.kills):
+            if winner is None or rank > winner_rank:
                 winner = _CaptureMvp(player, kills, damage)
+                winner_rank = rank
     return winner
 
 
