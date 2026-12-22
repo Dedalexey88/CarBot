@@ -219,6 +219,35 @@ class NotificationTests(unittest.TestCase):
         self.assertFalse(bot.should_send_streetwars(tuesday))
         bot.streetwars_data.update({"enabled": False, "last_key": None})
 
+    def test_ostrov_schedule_reminder_and_event_days(self):
+        bot.ostrov_data.update({"enabled": True, "last_key": None})
+        try:
+            # Среда 20:20 и Суббота 20:20 — напоминание на завтра
+            wednesday = dt.datetime(2026, 11, 4, 20, 20, tzinfo=bot.MOSCOW_TZ)
+            saturday = dt.datetime(2026, 11, 7, 20, 20, tzinfo=bot.MOSCOW_TZ)
+            wednesday_wrong = dt.datetime(2026, 11, 4, 20, 0, tzinfo=bot.MOSCOW_TZ)
+            self.assertTrue(bot.should_send_ostrov(wednesday))
+            self.assertTrue(bot.should_send_ostrov(saturday))
+            self.assertFalse(bot.should_send_ostrov(wednesday_wrong))
+
+            # Четверг и Воскресенье: 20:00, 20:20, 20:45, 21:00
+            for day in (5, 8):  # 2026-11-05 чт, 2026-11-08 вс
+                for hour, minute in ((20, 0), (20, 20), (20, 45), (21, 0)):
+                    moment = dt.datetime(2026, 11, day, hour, minute, tzinfo=bot.MOSCOW_TZ)
+                    self.assertTrue(bot.should_send_ostrov(moment))
+                wrong = dt.datetime(2026, 11, day, 20, 30, tzinfo=bot.MOSCOW_TZ)
+                self.assertFalse(bot.should_send_ostrov(wrong))
+
+            # Пятница — не день оповещений
+            friday = dt.datetime(2026, 11, 6, 20, 20, tzinfo=bot.MOSCOW_TZ)
+            self.assertFalse(bot.should_send_ostrov(friday))
+
+            # Защита от повтора в ту же минуту
+            bot.ostrov_data["last_key"] = bot.minute_key(wednesday)
+            self.assertFalse(bot.should_send_ostrov(wednesday))
+        finally:
+            bot.ostrov_data.update({"enabled": False, "last_key": None})
+
 
 class ConfigTests(unittest.TestCase):
     def test_env_int_rejects_garbage(self):

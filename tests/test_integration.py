@@ -240,9 +240,25 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_vzp_slash_command_calls_the_recruitment_flow(self):
         interaction = mock.Mock(channel_id=bot.VZP_CHANNEL_ID)
-        with mock.patch.object(bot.vzp_recruitment, "start", new_callable=mock.AsyncMock) as start:
+        with (
+            mock.patch.object(bot, "VZP_RECRUITMENT_ENABLED", True),
+            mock.patch.object(bot.vzp_recruitment, "start", new_callable=mock.AsyncMock) as start,
+        ):
             await bot.vzpgo_command.callback(interaction)
         start.assert_awaited_once_with(interaction)
+
+    async def test_vzp_slash_command_rejects_when_recruitment_disabled(self):
+        interaction = mock.Mock(channel_id=bot.VZP_CHANNEL_ID)
+        interaction.response.is_done.return_value = False
+        interaction.response.send_message = mock.AsyncMock()
+        with (
+            mock.patch.object(bot, "VZP_RECRUITMENT_ENABLED", False),
+            mock.patch.object(bot.vzp_recruitment, "start", new_callable=mock.AsyncMock) as start,
+        ):
+            await bot.vzpgo_command.callback(interaction)
+        start.assert_not_awaited()
+        interaction.response.send_message.assert_awaited_once()
+        self.assertTrue(interaction.response.send_message.await_args.kwargs["ephemeral"])
 
     async def test_vzp_maps_works_in_category_channels_and_threads(self):
         category_id = 1523340894949081238
@@ -315,9 +331,14 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_vzp_cleanup_handler_targets_only_its_own_channel(self):
         user = mock.Mock(bot=False)
-        managed = mock.Mock(author=user, channel=mock.Mock(id=bot.VZP_CHANNEL_ID))
+        channel_id = 1538899458157318165
+        managed = mock.Mock(author=user, channel=mock.Mock(id=channel_id))
         elsewhere = mock.Mock(author=user, channel=mock.Mock(id=bot.VZP_STATS_CHANNEL_ID))
-        with mock.patch.object(bot.vzp_recruitment, "delete_extra", new_callable=mock.AsyncMock) as delete:
+        with (
+            mock.patch.object(bot, "VZP_RECRUITMENT_ENABLED", True),
+            mock.patch.object(bot, "VZP_CHANNEL_ID", channel_id),
+            mock.patch.object(bot.vzp_recruitment, "delete_extra", new_callable=mock.AsyncMock) as delete,
+        ):
             await bot.on_message(elsewhere)
             await bot.on_message(managed)
         delete.assert_awaited_once_with(managed)
@@ -334,7 +355,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         register_calls = mock.Mock(side_effect=lambda: self.assertTrue(bot.checker_started))
         with (
             mock.patch.multiple(
-                bot, checker_started=False, vzp_panel_task=None, VZP_CHANNEL_ID=self.channel.id,
+                bot, checker_started=False, vzp_panel_task=None, VZP_RECRUITMENT_ENABLED=True,
+                VZP_CHANNEL_ID=self.channel.id,
                 CONTRACT_CHANNEL_ID=0, CAR_CHANNEL_ID=0, start_vzp_stats=mock.Mock(), start_vzp_best=start_best,
                 register_vzp_call_views=register_calls, print_startup_diagnostics=mock.Mock(),
                 log=mock.Mock(), sync_commands=mock.AsyncMock(), notification_loop=mock.AsyncMock(),
@@ -363,7 +385,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_vzp_raw_delete_handlers_forward_only_vzp_channel_ids(self):
         channel_id = self.channel.id
-        with mock.patch.object(bot, "VZP_CHANNEL_ID", channel_id), \
+        with mock.patch.object(bot, "VZP_RECRUITMENT_ENABLED", True), \
+                mock.patch.object(bot, "VZP_CHANNEL_ID", channel_id), \
                 mock.patch.object(bot.vzp_recruitment, "panel_deleted", new_callable=mock.AsyncMock) as deleted:
             await bot.on_raw_message_delete(mock.Mock(channel_id=channel_id + 1, message_id=10))
             await bot.on_raw_bulk_message_delete(mock.Mock(channel_id=channel_id + 1, message_ids={10, 11}))
@@ -551,7 +574,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VzpCallTests(unittest.IsolatedAsyncioTestCase):
-    channel_id = 1563579953398948012
+    channel_id = 1580957993732677683
 
     def interaction(self, *, channel_id=None, **kwargs):
         interaction = mock.Mock(guild_id=123, channel_id=self.channel_id if channel_id is None else channel_id, **kwargs)
@@ -636,6 +659,7 @@ class VzpCallTests(unittest.IsolatedAsyncioTestCase):
                 interaction.followup.send.side_effect = followup
                 with (
                     mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id),
+                    mock.patch.object(bot, "VZP_CALL_ENABLED", True),
                     mock.patch.object(bot, "get_vzp_calls", side_effect=calls.__getitem__),
                 ):
                     await command.callback(interaction)
@@ -665,7 +689,10 @@ class VzpCallTests(unittest.IsolatedAsyncioTestCase):
                 for configured, channel in ((self.channel_id, thread), (0, mock.Mock(id=self.channel_id))):
                     with self.subTest(action=action.__name__, channel=channel.id, enabled=bool(configured)):
                         interaction = self.interaction(channel_id=channel.id, channel=channel)
-                        with mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", configured):
+                        with (
+                            mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", configured),
+                            mock.patch.object(bot, "VZP_CALL_ENABLED", True),
+                        ):
                             await action(interaction)
                         interaction.response.send_message.assert_awaited_once()
                         reply = interaction.response.send_message.await_args
@@ -678,10 +705,40 @@ class VzpCallTests(unittest.IsolatedAsyncioTestCase):
                         interaction.edit_original_response.assert_not_awaited()
         load.assert_not_called()
 
+    async def test_call_disabled_by_default_and_toggled_by_vzp_start_and_vzp_off(self):
+        self.assertFalse(bot.VZP_CALL_ENABLED)
+        manager = mock.Mock(roles=[mock.Mock(id=1, name="High VZP", is_default=lambda: False)])
+        regular = mock.Mock(roles=[mock.Mock(id=2, name="Member", is_default=lambda: False)])
+        button = bot.VzpCallButton("atk", Path("unused.png"), label="Завод")
+        with (
+            mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id),
+            mock.patch.object(bot, "VZP_CALL_ENABLED", False),
+            mock.patch.object(bot, "get_vzp_calls") as load,
+        ):
+            for action in (bot.vzp_call_command.callback, button.callback):
+                interaction = self.interaction(user=manager)
+                await action(interaction)
+                interaction.response.send_message.assert_awaited_once()
+                self.assertIn("/vzp_start", interaction.response.send_message.await_args.args[0])
+            load.assert_not_called()
+
+            denied = self.interaction(user=regular)
+            await bot.vzp_start_command.callback(denied)
+            self.assertFalse(bot.VZP_CALL_ENABLED)
+
+            enable = self.interaction(user=manager)
+            await bot.vzp_start_command.callback(enable)
+            self.assertTrue(bot.VZP_CALL_ENABLED)
+
+            disable = self.interaction(user=manager)
+            await bot.vzp_off_command.callback(disable)
+            self.assertFalse(bot.VZP_CALL_ENABLED)
+
     async def test_empty_call_folders_send_private_notice_without_menus(self):
         interaction = self.interaction()
         with (
             mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id),
+            mock.patch.object(bot, "VZP_CALL_ENABLED", True),
             mock.patch.object(bot, "get_vzp_calls", return_value=[]),
         ):
             await bot.vzp_call_command.callback(interaction)
@@ -700,7 +757,10 @@ class VzpCallTests(unittest.IsolatedAsyncioTestCase):
             view = bot.VzpCallsView("def", [(path.stem, path)])
             menu.components = view.to_components()
             button, = view.children
-            with mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id):
+            with (
+                mock.patch.object(bot, "VZP_CALL_CHANNEL_ID", self.channel_id),
+                mock.patch.object(bot, "VZP_CALL_ENABLED", True),
+            ):
                 await button.callback(interaction)
 
             interaction.response.defer.assert_awaited_once_with(ephemeral=False, thinking=True)

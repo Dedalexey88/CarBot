@@ -33,7 +33,7 @@ from discord import app_commands
 from discord.ext import tasks
 from discord.ui import Button, Modal, Select, TextInput, View
 
-from vzp_recruitment import DEFAULT_VOICE_CHANNEL_ID, StartView as VzpStartView, VzpRecruitment
+from vzp_recruitment import DEFAULT_VOICE_CHANNEL_ID, StartView as VzpStartView, VzpRecruitment, can_manage as vzp_can_manage
 
 # ---------------------------------------------------------------------------
 # Консоль и пути
@@ -122,18 +122,22 @@ CAR_CHANNEL_ID = env_int("CAR_CHANNEL_ID", 1525982684281704599)
 LOG_CHANNEL_ID = env_int("LOG_CHANNEL_ID")
 
 # Каналы игровых событий. Можно переопределить через переменные окружения.
-GW_CHANNEL_ID = env_int("GW_CHANNEL_ID", 1544246587918782504)
+FRACTION = env_int("FRACTION", 1584940664494227538)  # Фракционное и семейное объявление
+GW_CHANNEL_ID = env_int("GW_CHANNEL_ID", FRACTION)
 STREETWARS_CHANNEL_ID = env_int("STREETWARS_CHANNEL_ID", 1544246587918782504)
 CHR_CHANNEL_ID = env_int("CHR_CHANNEL_ID", 1544246587918782504)
-DROP_CHANNEL_ID = env_int("DROP_CHANNEL_ID", 1544246587918782504)
-VZH_CHANNEL_ID = env_int("VZH_CHANNEL_ID", 1544246587918782504)
+DROP_CHANNEL_ID = env_int("DROP_CHANNEL_ID", FRACTION)
+VZH_CHANNEL_ID = env_int("VZH_CHANNEL_ID", FRACTION)
+OSTROV_CHANNEL_ID = env_int("OSTROV_CHANNEL_ID", FRACTION)
 
-VZP_CHANNEL_ID = env_int("VZP_CHANNEL_ID", 1538899458157318165)
+VZP_CHANNEL_ID = env_int("VZP_CHANNEL_ID", 0)
 VZP_MAPS_CATEGORY_ID = 1523340894949081238
 VZP_MANAGER_ROLE_IDS = env_role_ids("VZP_MANAGER_ROLE_IDS")
 VZP_VOICE_CHANNEL_ID = env_int("VZP_VOICE_CHANNEL_ID", DEFAULT_VOICE_CHANNEL_ID)
 VZP_STATS_CHANNEL_ID = env_int("VZP_STATS_CHANNEL_ID", 1563215036233682975)
-VZP_CALL_CHANNEL_ID = env_int("VZP_CALL_CHANNEL_ID", 1563579953398948012)
+VZP_CALL_CHANNEL_ID = env_int("VZP_CALL_CHANNEL_ID", 1580957993732677683)
+VZP_CALL_ENABLED = False
+VZP_RECRUITMENT_ENABLED = False
 COLLECTION_CHANNELS = (VZP_CHANNEL_ID, CONTRACT_CHANNEL_ID)
 for collection_id in COLLECTION_CHANNELS:
     if collection_id and (COLLECTION_CHANNELS.count(collection_id) > 1
@@ -467,11 +471,17 @@ STREETWARS_DAYS = {
     5: {"day": "Суббота", "graffiti": "№46", "file": "46.png"},
 }
 
+OSTROV_REMINDER_DAYS = {2: "Среда", 5: "Суббота"}
+OSTROV_REMINDER_TIME = (20, 20)
+OSTROV_EVENT_DAYS = {3: "Четверг", 6: "Воскресенье"}
+OSTROV_EVENT_TIMES = [(20, 0), (20, 20), (20, 45), (21, 0)]
+
 gw_data = {"enabled": False, "last_key": None}
 streetwars_data = {"enabled": False, "last_key": None}
 chr_data = {"enabled": False, "last_key": None}
 drop_data = {"enabled": False, "last_key": None}
 vzh_data = {"enabled": False, "last_key": None}
+ostrov_data = {"enabled": False, "last_key": None}
 
 
 async def respond(interaction: discord.Interaction, message: str, *, ephemeral: bool = True) -> None:
@@ -1251,7 +1261,7 @@ async def contract_message_handler(message: discord.Message) -> None:
 
 
 vzp_recruitment = VzpRecruitment(
-    client, VZP_CHANNEL_ID, log,
+    client, VZP_CHANNEL_ID if VZP_RECRUITMENT_ENABLED else 0, log,
     guild_id=GUILD_ID, manager_role_ids=VZP_MANAGER_ROLE_IDS, voice_channel_id=VZP_VOICE_CHANNEL_ID,
 )
 
@@ -1331,6 +1341,9 @@ async def _vzp_call_channel_allowed(interaction: discord.Interaction) -> bool:
         return False
     if interaction.channel_id != VZP_CALL_CHANNEL_ID:
         await respond(interaction, f"❌ Используйте колы ВЗП в канале <#{VZP_CALL_CHANNEL_ID}>.")
+        return False
+    if not VZP_CALL_ENABLED:
+        await respond(interaction, "❌ Колы ВЗП сейчас отключены. Включить: `/vzp_start`.")
         return False
     return True
 
@@ -1529,6 +1542,59 @@ async def send_vzh_notification() -> None:
     log(f"✅ Оповещение ВЗХ отправлено в {now:%H:%M} ({day_type})")
 
 
+def should_send_ostrov(moment: Optional[dt.datetime] = None) -> bool:
+    if not ostrov_data.get("enabled"):
+        return False
+    moment = moment or now_msk()
+    if ostrov_data.get("last_key") == minute_key(moment):
+        return False
+    slot = (moment.hour, moment.minute)
+    if moment.weekday() in OSTROV_REMINDER_DAYS and slot == OSTROV_REMINDER_TIME:
+        return True
+    if moment.weekday() in OSTROV_EVENT_DAYS and slot in OSTROV_EVENT_TIMES:
+        return True
+    return False
+
+
+async def send_ostrov_notification() -> None:
+    if not ostrov_data.get("enabled"):
+        return
+    channel = client.get_channel(OSTROV_CHANNEL_ID)
+    if channel is None:
+        log(f"❌ Канал Войны за Кайо-Перико не найден! ID: {OSTROV_CHANNEL_ID}")
+        return
+    now = now_msk()
+    slot = (now.hour, now.minute)
+    if now.weekday() in OSTROV_REMINDER_DAYS and slot == OSTROV_REMINDER_TIME:
+        message = (
+            "@everyone\n"
+            "🏝️ **Война за Кайо-Перико!**\n"
+            "📅 Напоминаю, что **завтра** состоится контент **Война за Кайо-Перико** в **21:00** (по МСК)!\n"
+            "🎒 Готовимся заранее!"
+        )
+    elif now.weekday() in OSTROV_EVENT_DAYS and slot in OSTROV_EVENT_TIMES:
+        if slot == (20, 0):
+            action = "📢 **До начала Войны за Кайо-Перико остался 1 час!**"
+        elif slot == (20, 20):
+            action = "⏰ **До начала Войны за Кайо-Перико осталось 40 минут! Готовимся и собираемся!**"
+        elif slot == (20, 45):
+            action = "🏃 **До начала Войны за Кайо-Перико осталось 15 минут! Финальный сбор!**"
+        else:
+            action = "🚨 **НАЧАЛО СОБЫТИЯ — Война за Кайо-Перико!**"
+        message = (
+            "@everyone\n"
+            "🏝️ **Война за Кайо-Перико!**\n"
+            f"📅 День: **{OSTROV_EVENT_DAYS[now.weekday()]}**\n"
+            f"⏰ Время: **{now:%H:%M}** (по МСК)\n"
+            f"{action}"
+        )
+    else:
+        return
+    await _send_with_optional_file(channel, message, BASE_DIR / "foto" / "ostrov.png", "ostrov.png")
+    ostrov_data["last_key"] = minute_key(now)
+    log(f"✅ Оповещение Войны за Кайо-Перико отправлено в {now:%H:%M}")
+
+
 async def notification_loop() -> None:
     await client.wait_until_ready()
     while not client.is_closed():
@@ -1543,6 +1609,8 @@ async def notification_loop() -> None:
                 await send_vzh_notification()
             if should_send_streetwars():
                 await send_streetwars_notification()
+            if should_send_ostrov():
+                await send_ostrov_notification()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1622,7 +1690,7 @@ def start_vzp_best() -> None:
 
 def start_vzp_panel_watch() -> None:
     global vzp_panel_task
-    if not VZP_CHANNEL_ID or (vzp_panel_task is not None and not vzp_panel_task.done()):
+    if not VZP_RECRUITMENT_ENABLED or not VZP_CHANNEL_ID or (vzp_panel_task is not None and not vzp_panel_task.done()):
         return
     client.add_view(VzpStartView(vzp_recruitment))
     vzp_panel_task = asyncio.create_task(vzp_recruitment.watch_panel(), name="vzp-panel-watch")
@@ -1653,8 +1721,10 @@ def print_startup_diagnostics() -> None:
     for channel_id, name in [
         (VZP_CHANNEL_ID, "Сбор реакций на ВЗП"), (VZP_STATS_CHANNEL_ID, "Статистика ВЗП"),
         (VZP_CALL_CHANNEL_ID, "Колы ВЗП"),
+        (FRACTION, "Фракционное и семейное объявление"),
         (GW_CHANNEL_ID, "GW"), (STREETWARS_CHANNEL_ID, "Street Wars"), (CHR_CHANNEL_ID, "Чёрный рынок"),
-        (DROP_CHANNEL_ID, "ДРОП"), (VZH_CHANNEL_ID, "ВЗХ"), (CONTRACT_CHANNEL_ID, "Контракты"),
+        (DROP_CHANNEL_ID, "ДРОП"), (VZH_CHANNEL_ID, "ВЗХ"), (OSTROV_CHANNEL_ID, "Война за Кайо-Перико"),
+        (CONTRACT_CHANNEL_ID, "Контракты"),
         (CAR_CHANNEL_ID, "Машины"), (LOG_CHANNEL_ID, "Логи"),
     ]:
         if not channel_id:
@@ -1696,7 +1766,7 @@ async def on_ready() -> None:
 
 @client.event
 async def on_message(message: discord.Message) -> None:
-    if VZP_CHANNEL_ID and message.channel.id == VZP_CHANNEL_ID:
+    if VZP_RECRUITMENT_ENABLED and VZP_CHANNEL_ID and message.channel.id == VZP_CHANNEL_ID:
         await vzp_recruitment.delete_extra(message)
         return
     if message.author == client.user or message.author.bot:
@@ -1708,13 +1778,13 @@ async def on_message(message: discord.Message) -> None:
 
 @client.event
 async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent) -> None:
-    if VZP_CHANNEL_ID and payload.channel_id == VZP_CHANNEL_ID:
+    if VZP_RECRUITMENT_ENABLED and VZP_CHANNEL_ID and payload.channel_id == VZP_CHANNEL_ID:
         await vzp_recruitment.panel_deleted(payload.channel_id, {payload.message_id})
 
 
 @client.event
 async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent) -> None:
-    if VZP_CHANNEL_ID and payload.channel_id == VZP_CHANNEL_ID:
+    if VZP_RECRUITMENT_ENABLED and VZP_CHANNEL_ID and payload.channel_id == VZP_CHANNEL_ID:
         await vzp_recruitment.panel_deleted(payload.channel_id, payload.message_ids)
 
 
@@ -1750,6 +1820,9 @@ async def contr_autocomplete(interaction: discord.Interaction, current: str) -> 
 @command(name="vzpgo", description="Объявить сбор реакций на ВЗП (для High VZP и Dep.High VZP)")
 @app_commands.guild_only()
 async def vzpgo_command(interaction: discord.Interaction) -> None:
+    if not VZP_RECRUITMENT_ENABLED:
+        await respond(interaction, "❌ Сбор реакций на ВЗП временно отключён.")
+        return
     await vzp_recruitment.start(interaction)
 
 
@@ -1864,6 +1937,40 @@ async def vzp_maps_command(interaction: discord.Interaction) -> None:
     )
 
 
+@command(name="vzp_start", description="Включить работу колов ВЗП в канале колов")
+@app_commands.guild_only()
+async def vzp_start_command(interaction: discord.Interaction) -> None:
+    global VZP_CALL_ENABLED
+    if not VZP_CALL_CHANNEL_ID:
+        await respond(interaction, "❌ Канал колов ВЗП отключён.")
+        return
+    if not vzp_can_manage(interaction.user, VZP_MANAGER_ROLE_IDS):
+        await respond(interaction, "❌ Нужна одна из ролей: High VZP или Dep.High VZP.")
+        return
+    if VZP_CALL_ENABLED:
+        await respond(interaction, f"✅ Колы ВЗП уже включены в канале <#{VZP_CALL_CHANNEL_ID}>.")
+        return
+    VZP_CALL_ENABLED = True
+    await respond(interaction, f"✅ Колы ВЗП включены в канале <#{VZP_CALL_CHANNEL_ID}>.")
+
+
+@command(name="vzp_off", description="Отключить работу колов ВЗП в канале колов")
+@app_commands.guild_only()
+async def vzp_off_command(interaction: discord.Interaction) -> None:
+    global VZP_CALL_ENABLED
+    if not VZP_CALL_CHANNEL_ID:
+        await respond(interaction, "❌ Канал колов ВЗП отключён.")
+        return
+    if not vzp_can_manage(interaction.user, VZP_MANAGER_ROLE_IDS):
+        await respond(interaction, "❌ Нужна одна из ролей: High VZP или Dep.High VZP.")
+        return
+    if not VZP_CALL_ENABLED:
+        await respond(interaction, f"🔕 Колы ВЗП уже отключены в канале <#{VZP_CALL_CHANNEL_ID}>.")
+        return
+    VZP_CALL_ENABLED = False
+    await respond(interaction, f"🔕 Колы ВЗП отключены в канале <#{VZP_CALL_CHANNEL_ID}>.")
+
+
 @command(name="vzp_call", description="Показать заготовки колов ВЗП на атаку и деф")
 @app_commands.guild_only()
 async def vzp_call_command(interaction: discord.Interaction) -> None:
@@ -1954,6 +2061,21 @@ vzh_off_command = notify_toggle_command(
     "vzh_off", "Отключить оповещения о ВЗХ - Война за Хаммеры", vzh_data, enable=False,
     on_text="", off_text="🔕 **Оповещения о ВЗХ отключены!**",
     already_on="", already_off="🔕 **Оповещения о ВЗХ уже отключены!**",
+)
+ostrov_on_command = notify_toggle_command(
+    "ostrov_on", "Включить оповещения о Войне за Кайо-Перико", ostrov_data, enable=True,
+    on_text=(
+        "🔔 **Оповещения о Войне за Кайо-Перико включены!**\n"
+        f"📢 Канал: <#{OSTROV_CHANNEL_ID}>\n"
+        "📅 Напоминание (Среда, Суббота): **20:20** (МСК)\n"
+        "⏰ В день события (Четверг, Воскресенье): **20:00, 20:20, 20:45, 21:00** (МСК)"
+    ),
+    off_text="", already_on="🔔 **Оповещения о Войне за Кайо-Перико уже включены!**", already_off="",
+)
+ostrov_off_command = notify_toggle_command(
+    "ostrov_off", "Отключить оповещения о Войне за Кайо-Перико", ostrov_data, enable=False,
+    on_text="", off_text="🔕 **Оповещения о Войне за Кайо-Перико отключены!**",
+    already_on="", already_off="🔕 **Оповещения о Войне за Кайо-Перико уже отключены!**",
 )
 
 
