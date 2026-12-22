@@ -11,6 +11,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import discord
@@ -25,6 +26,24 @@ BEST_PATH = f"{FAMILY_PATH}?roster=best"
 BEST_PLAYERS_LIMIT = 6
 POLL_SECONDS = 60
 DRIVER_RETRY_SECONDS = 60
+# Обычный User-Agent настольного Chrome: nginx/Cloudflare может отдавать HTTP 403
+# на HeadlessChrome или нестандартные заголовки.
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+BROWSER_LOCALE = "ru-RU"
+BROWSER_EXTRA_HEADERS = {
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+BROWSER_LAUNCH_ARGS = (
+    "--disable-blink-features=AutomationControlled",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+)
+STEALTH_INIT_SCRIPT = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+"""
 PENDING_LABELS = {"идёт", "идет", "в процессе"}
 MVP_LABEL = "СЦИ (Самый ценный игрок)"
 # Discord ANSI: жирный цвет текста, без цветного фона.
@@ -98,6 +117,25 @@ async def _route_page_request(route: Route) -> None:
         await route.continue_()
 
 
+def _browser_proxy() -> dict[str, str] | None:
+    raw = os.getenv("VZP_PROXY_URL", "").strip()
+    if not raw:
+        return None
+    parts = urlsplit(raw)
+    if not parts.scheme or not parts.hostname:
+        return {"server": raw}
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    server = f"{parts.scheme}://{host}" + (f":{parts.port}" if parts.port else "")
+    proxy: dict[str, str] = {"server": server}
+    if parts.username:
+        proxy["username"] = parts.username
+    if parts.password:
+        proxy["password"] = parts.password
+    return proxy
+
+
 class VzpSite:
     """Читает историю семьи и карточки каптов в Chromium."""
 
@@ -124,9 +162,15 @@ class VzpSite:
             await self.close()
         browser = self.browser
         if browser is None or not browser.is_connected():
+            launch_kwargs: dict[str, Any] = {
+                "args": list(BROWSER_LAUNCH_ARGS),
+                "timeout": 15_000,
+            }
+            if proxy := _browser_proxy():
+                launch_kwargs["proxy"] = proxy
             for channel in ("chrome", "msedge", None):
                 try:
-                    browser = await self.playwright.chromium.launch(channel=channel, timeout=15_000)
+                    browser = await self.playwright.chromium.launch(channel=channel, **launch_kwargs)
                     break
                 except BrowserError as exc:
                     if channel is None:
@@ -135,7 +179,17 @@ class VzpSite:
             self.browser = browser
             self.page = None
         if self.page is None or self.page.is_closed():
-            self.page = await browser.new_page()
+            self.page = await browser.new_page(
+                user_agent=BROWSER_USER_AGENT,
+                locale=BROWSER_LOCALE,
+                extra_http_headers=BROWSER_EXTRA_HEADERS,
+                viewport={"width": 1280, "height": 800},
+            )
+            add_init_script = getattr(self.page, "add_init_script", None)
+            if callable(add_init_script):
+                result = add_init_script(STEALTH_INIT_SCRIPT)
+                if asyncio.iscoroutine(result):
+                    await result
             self.page.on("crash", self._mark_crash)
             await self.page.route("**/*", _route_page_request)
         return self.page
@@ -143,6 +197,12 @@ class VzpSite:
     async def _navigate(self, path: str) -> Page:
         page = await self._get_page()
         response = await page.goto(SITE_URL + path, wait_until="commit", timeout=24_000)
+        if response is not None and response.status == 403:
+            # На некоторых серверах/IP защита может отдать 403 при первом запросе —
+            # пробуем переоткрыть чистый браузер с новым профилем и повторить один раз.
+            await self.close()
+            page = await self._get_page()
+            response = await page.goto(SITE_URL + path, wait_until="commit", timeout=24_000)
         if response is None or not response.ok:
             status = f"HTTP {response.status}" if response else "нет ответа"
             raise VzpSiteError(f"сайт ВЗП вернул {status} для {path}")
