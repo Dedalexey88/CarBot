@@ -702,10 +702,10 @@ async def watch_vzp_captures(client: discord.Client, channel_id: int, state_path
 
         report, section = pending_mvp[capture_id]
         await channel.send(
-            f"@everyone {MVP_LABEL}\n{section}",
+            f"{MVP_LABEL}\n{section}",
             reference=report.to_reference(fail_if_not_exists=False),
             nonce=f"vzp-mvp-{UUID(capture_id).hex[:16]}",
-            allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False, replied_user=False),
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         del pending_mvp[capture_id]
 

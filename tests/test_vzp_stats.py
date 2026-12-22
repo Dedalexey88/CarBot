@@ -632,13 +632,13 @@ class CapturePublisherTests(unittest.IsolatedAsyncioTestCase):
 
     def assert_mvp_reply(self, sent, *, capture_id, report, name, kills, damage):
         self.assertEqual(sent.args, (
-            f"@everyone {MVP_LABEL}\n```ansi\n{MVP_NAME_COLOR}{name}{ANSI_RESET}\n```\n"
+            f"{MVP_LABEL}\n```ansi\n{MVP_NAME_COLOR}{name}{ANSI_RESET}\n```\n"
             f"Убийств: **{kills}** · Урон: **{damage}**",
         ))
         self.assertNotIn("embed", sent.kwargs)
         self.assertIs(sent.kwargs["reference"], report.to_reference.return_value)
         self.assertEqual(sent.kwargs["nonce"], f"vzp-mvp-{capture_id.replace('-', '')[:16]}")
-        self.assertEqual(sent.kwargs["allowed_mentions"].to_dict(), {"parse": ["everyone"]})
+        self.assertEqual(sent.kwargs["allowed_mentions"].to_dict(), {"parse": []})
 
     async def test_worker_sends_report_without_mentions_then_mvp_reply(self):
         self.path.write_text("[]", encoding="utf-8")
